@@ -1,0 +1,1841 @@
+From bd6623bef00e2083e7e1e35a5010ad59209d5d4c Mon Sep 17 00:00:00 2001
+Message-ID: <bd6623bef00e2083e7e1e35a5010ad59209d5d4c.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+In-Reply-To: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+References: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+From: Conor Mahany <mahany25@gmail.com>
+Date: Thu, 1 Oct 2026 18:45:54 -0400
+Subject: [PATCH 23/26] chromecast: send local text subtitles as native WebVTT
+ tracks
+
+Collect complete local text tracks with VLC demuxers and subtitle
+decoders, publish immutable WebVTT resources, and advertise them in
+LOAD. Update caption selection with EDIT_TRACKS_INFO without flushing
+audio/video or resuming paused playback.
+
+Restore source timestamps before the existing transcode/mux chain and
+rebase captions against the first mux DTS, including skipped keyframes.
+
+Add extraction, HTTP and WebVTT regression tests plus a loopback Cast
+receiver that compares the transmitted media and caption clocks.
+---
+ .gitignore                                    |   3 +
+ modules/stream_out/Makefile.am                |   4 +
+ modules/stream_out/chromecast/cast.cpp        |  57 ++-
+ modules/stream_out/chromecast/chromecast.h    |  14 +-
+ .../stream_out/chromecast/chromecast_common.h |   4 +-
+ .../chromecast/chromecast_communication.cpp   |  38 +-
+ .../stream_out/chromecast/chromecast_ctrl.cpp |  64 ++-
+ .../chromecast/chromecast_demux.cpp           |  13 +
+ .../chromecast/chromecast_subtitles.cpp       | 439 ++++++++++++++++++
+ .../chromecast/chromecast_subtitles.h         |  42 ++
+ .../chromecast/chromecast_webvtt.hpp          |  85 ++++
+ test/Makefile.am                              |  13 +
+ .../modules/stream_out/chromecast_receiver.py | 381 +++++++++++++++
+ .../stream_out/chromecast_subtitles.cpp       | 145 ++++++
+ test/modules/stream_out/chromecast_timing.py  | 128 +++++
+ test/modules/stream_out/chromecast_webvtt.cpp |  33 ++
+ test/samples/chromecast.srt                   |  20 +
+ 17 files changed, 1474 insertions(+), 9 deletions(-)
+ create mode 100644 modules/stream_out/chromecast/chromecast_subtitles.cpp
+ create mode 100644 modules/stream_out/chromecast/chromecast_subtitles.h
+ create mode 100644 modules/stream_out/chromecast/chromecast_webvtt.hpp
+ create mode 100644 test/modules/stream_out/chromecast_receiver.py
+ create mode 100644 test/modules/stream_out/chromecast_subtitles.cpp
+ create mode 100644 test/modules/stream_out/chromecast_timing.py
+ create mode 100644 test/modules/stream_out/chromecast_webvtt.cpp
+ create mode 100644 test/samples/chromecast.srt
+
+diff --git a/.gitignore b/.gitignore
+index 2457d9108d..1963ffca41 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -53,3 +53,6 @@ build*/
+ contrib-*
+ install-*
+ !extras/package/apple/build.sh
++
++# Python regression test caches
++__pycache__/
+diff --git a/modules/stream_out/Makefile.am b/modules/stream_out/Makefile.am
+index 4cb31520fc..f8afb1e5a6 100644
+--- a/modules/stream_out/Makefile.am
++++ b/modules/stream_out/Makefile.am
+@@ -87,6 +87,10 @@ libstream_out_chromecast_plugin_la_SOURCES = stream_out/chromecast/cast.cpp stre
+ nodist_libstream_out_chromecast_plugin_la_SOURCES = stream_out/chromecast/@PROTOBUF_VERSION@/cast_channel.pb.cc
+ libstream_out_chromecast_plugin_la_CPPFLAGS = $(AM_CPPFLAGS) -Istream_out/chromecast/@PROTOBUF_VERSION@ $(CHROMECAST_CFLAGS)
+ libstream_out_chromecast_plugin_la_LIBADD = $(CHROMECAST_LIBS) $(SOCKET_LIBS)
++libstream_out_chromecast_plugin_la_SOURCES += \
++    stream_out/chromecast/chromecast_subtitles.cpp \
++    stream_out/chromecast/chromecast_subtitles.h \
++    stream_out/chromecast/chromecast_webvtt.hpp
+ CLEANFILES += $(nodist_libstream_out_chromecast_plugin_la_SOURCES)
+ 
+ if ENABLE_SOUT
+diff --git a/modules/stream_out/chromecast/cast.cpp b/modules/stream_out/chromecast/cast.cpp
+index cd73a107b3..594e109f2b 100644
+--- a/modules/stream_out/chromecast/cast.cpp
++++ b/modules/stream_out/chromecast/cast.cpp
+@@ -147,6 +147,7 @@ struct sout_stream_sys_t
+     std::vector<sout_stream_id_sys_t*> streams;
+     std::vector<sout_stream_id_sys_t*> out_streams;
+     unsigned int                       out_streams_added;
++    bool                               has_source_clock = false;
+ 
+ private:
+     std::string GetVencOption( sout_stream_t *, vlc_fourcc_t *,
+@@ -161,6 +162,8 @@ struct sout_stream_id_sys_t
+     es_format_t           fmt;
+     sout_stream_id_sys_t  *p_sub_id;
+     bool                  flushed;
++    vlc_tick_t            source_clock_offset;
++    bool                  has_source_timestamp;
+ };
+ 
+ #define SOUT_CFG_PREFIX "sout-chromecast-"
+@@ -322,12 +325,17 @@ static int ProxySend(sout_stream_t *p_stream, sout_stream_id_sys_t *id,
+             }
+         }
+ 
++        // Input packets have been restored to source time before transcoding.
++        // The muxer rebases this first DTS to zero, including skipped keyframes.
++        const vlc_tick_t first_dts = p_buffer->i_dts > VLC_TICK_INVALID
++                                    ? p_buffer->i_dts : p_buffer->i_pts;
++        const vlc_tick_t caption_origin = first_dts - VLC_TICK_0;
+         int ret = sout_StreamIdSend(p_stream->p_next, id, p_buffer);
+         if (ret == VLC_SUCCESS && !p_sys->cc_has_input)
+         {
+             /* Start the chromecast only when all streams are added into the
+              * last sout (the http one) */
+-            p_sys->p_intf->setHasInput(p_sys->mime);
++            p_sys->p_intf->setHasInput(p_sys->mime, caption_origin, p_sys->has_source_clock);
+             p_sys->cc_has_input = true;
+         }
+         return ret;
+@@ -705,9 +713,13 @@ static sout_stream_id_sys_t *Add(sout_stream_t *p_stream, const es_format_t *p_f
+         es_format_Copy( &p_sys_id->fmt, p_fmt );
+         p_sys_id->p_sub_id = NULL;
+         p_sys_id->flushed = false;
++        p_sys_id->source_clock_offset = 0;
++        p_sys_id->has_source_timestamp = false;
+ 
+         p_sys->streams.push_back( p_sys_id );
+         p_sys->es_changed = true;
++        if (p_fmt->i_cat == SPU_ES)
++            p_sys->p_intf->setSubtitle(p_fmt);
+     }
+     return p_sys_id;
+ }
+@@ -724,6 +736,8 @@ static void DelInternal(sout_stream_t *p_stream, sout_stream_id_sys_t *id,
+         sout_stream_id_sys_t *p_sys_id = *it;
+         if ( p_sys_id == id )
+         {
++            if (p_sys_id->fmt.i_cat == SPU_ES)
++                p_sys->p_intf->setSubtitle(NULL);
+             if ( p_sys_id->p_sub_id != NULL )
+             {
+                 sout_StreamIdDel( p_sys->p_out, p_sys_id->p_sub_id );
+@@ -1326,6 +1340,28 @@ static int Send(sout_stream_t *p_stream, sout_stream_id_sys_t *id,
+     sout_stream_sys_t *p_sys = p_stream->p_sys;
+     vlc_mutex_locker locker(&p_sys->lock);
+ 
++    if (id->fmt.i_cat == SPU_ES)
++    {
++        // Captions are served as a complete native WebVTT resource. They must
++        // never enter the A/V muxer or be treated as a failed video stream.
++        p_sys->p_intf->setSubtitle(&id->fmt);
++        block_Release(p_buffer);
++        return VLC_SUCCESS;
++    }
++
++    if (id->has_source_timestamp)
++    {
++        // The receiver owns playback pacing. Sender pauses must not create
++        // gaps in its media timestamps or move captions relative to the video.
++        if (p_buffer->i_pts > VLC_TICK_INVALID)
++            p_buffer->i_pts += id->source_clock_offset;
++        if (p_buffer->i_dts > VLC_TICK_INVALID)
++            p_buffer->i_dts += id->source_clock_offset;
++        id->has_source_timestamp = false;
++        if (id->fmt.i_cat == VIDEO_ES)
++            p_sys->has_source_clock = true;
++    }
++
+     if( p_sys->isFlushing( p_stream ) || p_sys->cc_eof )
+     {
+         block_Release( p_buffer );
+@@ -1405,6 +1441,23 @@ static void on_input_event_cb(void *data, enum cc_input_event event, union cc_in
+     }
+ }
+ 
++static int Control(sout_stream_t *stream, int query, va_list args)
++{
++    if (query != SOUT_STREAM_SOURCE_TIMESTAMPS)
++        return VLC_EGENERIC;
++    sout_stream_id_sys_t *id = va_arg(args, sout_stream_id_sys_t *);
++    const vlc_tick_t source = va_arg(args, vlc_tick_t);
++    const vlc_tick_t clocked = va_arg(args, vlc_tick_t);
++    sout_stream_sys_t *sys = stream->p_sys;
++    vlc_mutex_locker locker(&sys->lock);
++    if (id->fmt.i_cat == VIDEO_ES || id->fmt.i_cat == AUDIO_ES)
++    {
++        id->source_clock_offset = source - clocked;
++        id->has_source_timestamp = true;
++    }
++    return VLC_SUCCESS;
++}
++
+ /*****************************************************************************
+  * Open: connect to the Chromecast and initialize the sout
+  *****************************************************************************/
+@@ -1495,6 +1548,7 @@ static int Open(vlc_object_t *p_this)
+     p_stream->pf_del     = Del;
+     p_stream->pf_send    = Send;
+     p_stream->pf_flush   = Flush;
++    p_stream->pf_control = Control;
+ 
+     p_stream->p_sys = p_sys;
+ 
+@@ -1531,4 +1585,3 @@ static void Close(vlc_object_t *p_this)
+     /* Delete last since p_intf and p_sys depends on httpd_host */
+     httpd_HostDelete(httpd_host);
+ }
+-
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 031055476a..225dce4c4f 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -44,6 +44,7 @@
+ #endif
+ #include "cast_channel.pb.h"
+ #include "chromecast_common.h"
++#include "chromecast_subtitles.h"
+ 
+ #define PACKET_HEADER_LEN 4
+ 
+@@ -120,7 +121,9 @@ public:
+     unsigned msgReceiverClose(const std::string& destinationId);
+     unsigned msgAuth();
+     unsigned msgPlayerLoad( const std::string& destinationId,
+-                            const std::string& mime, const vlc_meta_t *p_meta );
++                            const std::string& mime, const vlc_meta_t *p_meta,
++                            const std::vector<ChromecastSubtitleTrack> &, unsigned activeTrack );
++    unsigned msgPlayerSetTracks( const std::string &, int64_t mediaSessionId, unsigned activeTrack );
+     unsigned msgPlayerPlay( const std::string& destinationId, int64_t mediaSessionId );
+     unsigned msgPlayerStop( const std::string& destinationId, int64_t mediaSessionId );
+     unsigned msgPlayerPause( const std::string& destinationId, int64_t mediaSessionId );
+@@ -172,7 +175,9 @@ struct intf_sys_t
+     ~intf_sys_t();
+ 
+     void setRetryOnFail(bool);
+-    void setHasInput(const std::string mime_type = "");
++    void setHasInput(const std::string mime_type = "", vlc_tick_t caption_origin = 0,
++                     bool have_caption_clock = false);
++    void setSubtitle(const es_format_t *);
+ 
+     void setOnInputEventCb(on_input_event_itf on_input_event, void *on_input_event_data);
+     void setDemuxEnabled(bool enabled, on_paused_changed_itf on_paused_changed,
+@@ -238,6 +243,9 @@ private:
+     static void set_pause_state(void*, bool paused);
+ 
+     static void set_meta(void*, vlc_meta_t *p_meta);
++    static void set_input_item(void *, input_item_t *);
++    static bool select_subtitle(void *, int);
++    bool updateSubtitleSelection();
+ 
+     void prepareHttpArtwork();
+ 
+@@ -280,6 +288,8 @@ private:
+     bool m_interrupted;
+ 
+     vlc_meta_t *m_meta;
++    std::unique_ptr<ChromecastSubtitles> m_subtitles;
++    std::vector<ChromecastSubtitleTrack> m_subtitle_tracks;
+ 
+     vlc_interrupt_t *m_ctl_thread_interrupt;
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_common.h b/modules/stream_out/chromecast/chromecast_common.h
+index 35abdd00a4..264911be25 100644
+--- a/modules/stream_out/chromecast/chromecast_common.h
++++ b/modules/stream_out/chromecast/chromecast_common.h
+@@ -70,6 +70,9 @@ typedef struct
+ 
+     void (*pf_set_meta)(void*, vlc_meta_t *p_meta);
+ 
++    void (*pf_set_input_item)(void *, input_item_t *);
++    bool (*pf_select_subtitle)(void *, int source_id);
++
+ } chromecast_common;
+ 
+ # ifdef __cplusplus
+@@ -77,4 +80,3 @@ typedef struct
+ # endif
+ 
+ #endif // VLC_CHROMECAST_COMMON_H
+-
+diff --git a/modules/stream_out/chromecast/chromecast_communication.cpp b/modules/stream_out/chromecast/chromecast_communication.cpp
+index 477b3fde11..bfb223e657 100644
+--- a/modules/stream_out/chromecast/chromecast_communication.cpp
++++ b/modules/stream_out/chromecast/chromecast_communication.cpp
+@@ -357,12 +357,34 @@ std::string ChromecastCommunication::GetMedia( const std::string& mime,
+ }
+ 
+ unsigned ChromecastCommunication::msgPlayerLoad( const std::string& destinationId,
+-                                             const std::string& mime, const vlc_meta_t *p_meta )
++                                             const std::string& mime, const vlc_meta_t *p_meta,
++                                             const std::vector<ChromecastSubtitleTrack> &tracks,
++                                             unsigned activeTrack )
+ {
+     unsigned id = getNextRequestId();
+     std::stringstream ss;
+     ss << "{\"type\":\"LOAD\","
+-       <<  "\"media\":{" << GetMedia( mime, p_meta ) << "},"
++       <<  "\"media\":{" << GetMedia( mime, p_meta );
++    if (!tracks.empty())
++    {
++        ss << ",\"tracks\":[";
++        bool first = true;
++        for (const auto &track : tracks)
++        {
++            if (!first) ss << ',';
++            first = false;
++            ss << "{\"trackId\":" << track.id
++               << ",\"type\":\"TEXT\",\"subtype\":\"SUBTITLES\",\"trackContentType\":\"text/vtt\""
++               << ",\"trackContentId\":\"" << escape_json(track.url)
++               << "\",\"language\":\"" << escape_json(track.language)
++               << "\",\"name\":\"" << escape_json(track.name) << "\"}";
++        }
++        ss << ']';
++    }
++    ss << "},\"activeTrackIds\":[";
++    for (const auto &track : tracks)
++        if (track.id == activeTrack) ss << activeTrack;
++    ss << "],"
+        <<  "\"autoplay\":\"false\","
+        <<  "\"requestId\":" << id
+        << "}";
+@@ -370,6 +392,18 @@ unsigned ChromecastCommunication::msgPlayerLoad( const std::string& destinationI
+     return pushMediaPlayerMessage( destinationId, ss ) == VLC_SUCCESS ? id : kInvalidId;
+ }
+ 
++unsigned ChromecastCommunication::msgPlayerSetTracks(const std::string &destinationId,
++                                                     int64_t mediaSessionId, unsigned activeTrack)
++{
++    unsigned id = getNextRequestId();
++    std::stringstream ss;
++    ss << "{\"type\":\"EDIT_TRACKS_INFO\",\"mediaSessionId\":" << mediaSessionId
++       << ",\"activeTrackIds\":[";
++    if (activeTrack) ss << activeTrack;
++    ss << "],\"requestId\":" << id << '}';
++    return pushMediaPlayerMessage(destinationId, ss) == VLC_SUCCESS ? id : kInvalidId;
++}
++
+ unsigned ChromecastCommunication::msgPlayerPlay( const std::string& destinationId, int64_t mediaSessionId )
+ {
+     assert(mediaSessionId != 0);
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 0180000797..34ff76b7a9 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -134,6 +134,7 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     std::stringstream ss;
+     ss << "http://" << m_communication->getServerIp() << ":" << port;
+     m_art_http_ip = ss.str();
++    m_subtitles.reset(new ChromecastSubtitles(p_this, httpd_host, getHttpStreamPath()));
+ 
+     char *device_name = var_GetString(p_this, "sout-chromecast-device-name");
+     if (device_name)
+@@ -149,6 +150,8 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     m_common.pf_send_input_event = send_input_event;
+     m_common.pf_set_pause_state  = set_pause_state;
+     m_common.pf_set_meta         = set_meta;
++    m_common.pf_set_input_item   = set_input_item;
++    m_common.pf_select_subtitle  = select_subtitle;
+ 
+     assert( var_Type( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME) == 0 );
+     if (var_Create( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, VLC_VAR_ADDRESS ) == VLC_SUCCESS )
+@@ -382,7 +385,8 @@ void intf_sys_t::tryLoad()
+     // Reset the mediaSessionID to allow the new session to become the current one.
+     // we cannot start a new load when the last one is still processing
+     m_last_request_id =
+-        m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta );
++        m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta,
++                                       m_subtitle_tracks, m_subtitles->ActiveTrack() );
+     if( m_last_request_id != ChromecastCommunication::kInvalidId )
+         m_state = Loading;
+ }
+@@ -393,7 +397,8 @@ void intf_sys_t::setRetryOnFail( bool enabled )
+     m_retry_on_fail = enabled;
+ }
+ 
+-void intf_sys_t::setHasInput( const std::string mime_type )
++void intf_sys_t::setHasInput( const std::string mime_type, vlc_tick_t caption_origin,
++                            bool have_caption_clock )
+ {
+     vlc_mutex_locker locker(&m_lock);
+     msg_Dbg( m_module, "Loading content" );
+@@ -402,6 +407,11 @@ void intf_sys_t::setHasInput( const std::string mime_type )
+         reinit();
+ 
+     this->m_mime = mime_type;
++    m_subtitle_tracks.clear();
++    if (have_caption_clock)
++        m_subtitle_tracks = m_subtitles->Publish(m_art_http_ip, caption_origin);
++    else if (m_subtitles->ActiveTrack())
++        msg_Warn(m_module, "Cannot map subtitle timestamps through this stream output chain");
+ 
+     /* new input: clear message queue */
+     std::queue<QueueableMessages> empty;
+@@ -424,6 +434,56 @@ void intf_sys_t::setHasInput( const std::string mime_type )
+     vlc_cond_signal( &m_stateChangedCond );
+ }
+ 
++void intf_sys_t::set_input_item(void *opaque, input_item_t *item)
++{
++    intf_sys_t *self = static_cast<intf_sys_t *>(opaque);
++    // Do not hold the controller lock while scanning a local input.
++    try { self->m_subtitles->SetInput(item); }
++    catch (const std::bad_alloc &) { msg_Err(self->m_module, "Not enough memory for native captions"); }
++}
++
++void intf_sys_t::setSubtitle(const es_format_t *format)
++{
++    bool changed;
++    try { changed = m_subtitles->Select(format); }
++    catch (const std::bad_alloc &) { msg_Err(m_module, "Not enough memory for native captions"); return; }
++    if (!changed) return;
++    if (!updateSubtitleSelection())
++        msg_Warn(m_module, "New subtitle file needs a playback restart before it can be cast");
++}
++
++bool intf_sys_t::select_subtitle(void *opaque, int source_id)
++{
++    intf_sys_t *self = static_cast<intf_sys_t *>(opaque);
++    try
++    {
++        return self->m_subtitles->SelectId(source_id) && self->updateSubtitleSelection();
++    }
++    catch (const std::bad_alloc &)
++    {
++        return false;
++    }
++}
++
++bool intf_sys_t::updateSubtitleSelection()
++{
++    vlc_mutex_locker locker(&m_lock);
++    if (m_mediaSessionId && isStatePlaying())
++    {
++        if (m_subtitle_tracks.empty())
++            return false; // Preserve normal A/V reloads for non-native output chains.
++        unsigned active = m_subtitles->ActiveTrack();
++        bool available = active == 0;
++        for (const auto &track : m_subtitle_tracks)
++            available = available || track.id == active;
++        if (available)
++            m_communication->msgPlayerSetTracks(m_appTransportId, m_mediaSessionId, active);
++        else
++            return false;
++    }
++    return true;
++}
++
+ bool intf_sys_t::isStateError() const
+ {
+     switch( m_state )
+diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
+index 724ad17bf1..013bb20ef9 100644
+--- a/modules/stream_out/chromecast/chromecast_demux.cpp
++++ b/modules/stream_out/chromecast/chromecast_demux.cpp
+@@ -53,6 +53,9 @@ struct demux_cc
+     {
+         resetDemuxEof();
+ 
++        p_renderer->pf_set_input_item(p_renderer->p_opaque,
++            p_demux->p_next->p_input ? input_GetItem(p_demux->p_next->p_input) : NULL);
++
+         vlc_meta_t *p_meta = vlc_meta_New();
+         if( likely(p_meta != NULL) )
+         {
+@@ -380,6 +383,15 @@ struct demux_cc
+             break;
+         }
+         case DEMUX_SET_ES:
++        {
++            va_list copy;
++            va_copy(copy, args);
++            int selected = va_arg(copy, int);
++            va_end(copy);
++            // Native tracks are already fully available to the receiver.
++            // Selecting one must not flush A/V or resume paused playback.
++            if (p_renderer->pf_select_subtitle(p_renderer->p_opaque, selected))
++                break;
+             /* Seek back to the last known pos when changing tracks. This will
+              * flush sout streams, make sout del/add called right away and
+              * clear CC buffers. */
+@@ -387,6 +399,7 @@ struct demux_cc
+             resetTimes();
+             resetDemuxEof();
+             break;
++        }
+         case DEMUX_FILTER_ENABLE:
+             p_renderer = static_cast<chromecast_common *>(
+                         var_InheritAddress( p_demux, CC_SHARED_VAR_NAME ) );
+diff --git a/modules/stream_out/chromecast/chromecast_subtitles.cpp b/modules/stream_out/chromecast/chromecast_subtitles.cpp
+new file mode 100644
+index 0000000000..2e0bd7e74f
+--- /dev/null
++++ b/modules/stream_out/chromecast/chromecast_subtitles.cpp
+@@ -0,0 +1,439 @@
++/*****************************************************************************
++ * chromecast_subtitles.cpp: native text subtitles for local Cast playback
++ *****************************************************************************
++ * Copyright (C) 2026 VLC authors and VideoLAN
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Lesser General Public License for more details.
++ *****************************************************************************/
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include "chromecast_subtitles.h"
++#include "chromecast_webvtt.hpp"
++#include <vlc_block.h>
++#include <vlc_codec.h>
++#include <vlc_demux.h>
++#include <vlc_es_out.h>
++#include <vlc_interrupt.h>
++#include <vlc_meta.h>
++#include <vlc_modules.h>
++#include <vlc_stream.h>
++#include <vlc_subpicture.h>
++#include <vlc_text_style.h>
++#include <vlc_url.h>
++#include <algorithm>
++#include <deque>
++#include <set>
++#include <vector>
++
++namespace
++{
++const size_t MAX_CAPTION_BYTES = 16 * 1024 * 1024;
++const size_t MAX_CUES = 100000;
++
++bool Supported(vlc_fourcc_t codec)
++{
++    return codec == VLC_CODEC_SUBT || codec == VLC_CODEC_TX3G || codec == VLC_CODEC_WEBVTT;
++}
++
++struct Track
++{
++    es_format_t format;
++    decoder_t *decoder = NULL;
++    std::vector<chromecast::Cue> cues;
++    size_t bytes = 0;
++    bool failed = false;
++    bool external = false;
++
++    Track(const es_format_t *fmt, int id)
++    {
++        es_format_Copy(&format, fmt);
++        format.i_id = id;
++    }
++    ~Track()
++    {
++        if (decoder)
++        {
++            if (decoder->p_module)
++                module_unneed(decoder, decoder->p_module);
++            if (decoder->p_description)
++                vlc_meta_Delete(decoder->p_description);
++            es_format_Clean(&decoder->fmt_in);
++            es_format_Clean(&decoder->fmt_out);
++            vlc_object_release(decoder);
++        }
++        es_format_Clean(&format);
++    }
++};
++
++subpicture_t *NewSubpicture(decoder_t *, const subpicture_updater_t *updater)
++{
++    subpicture_t *picture = subpicture_New(updater);
++    if (picture)
++        picture->b_subtitle = true;
++    return picture;
++}
++
++int QueueSubpicture(decoder_t *decoder, subpicture_t *picture)
++{
++    Track *track = static_cast<Track *>(decoder->p_queue_ctx);
++    try
++    {
++        video_format_t video;
++        video_format_Init(&video, VLC_CODEC_I420);
++        video.i_width = video.i_visible_width = 1920;
++        video.i_height = video.i_visible_height = 1080;
++        video.i_sar_num = video.i_sar_den = 1;
++        subpicture_Update(picture, &video, &video, picture->i_start);
++        video_format_Clean(&video);
++        std::string text;
++        for (subpicture_region_t *region = picture->p_region; region; region = region->p_next)
++        {
++            if (!text.empty() && region->p_text)
++                text += '\n';
++            for (text_segment_t *segment = region->p_text; segment; segment = segment->p_next)
++                if (segment->psz_text)
++                    text += segment->psz_text;
++        }
++        if (!text.empty() && picture->i_start >= VLC_TICK_0 && picture->i_stop > picture->i_start)
++        {
++            track->bytes += text.size();
++            if (track->bytes > MAX_CAPTION_BYTES || track->cues.size() >= MAX_CUES)
++                track->failed = true;
++            else
++                track->cues.push_back({ picture->i_start - VLC_TICK_0,
++                                        picture->i_stop - VLC_TICK_0, std::move(text) });
++        }
++    }
++    catch (const std::bad_alloc &)
++    {
++        track->failed = true;
++    }
++    subpicture_Delete(picture);
++    return track->failed ? VLC_EGENERIC : VLC_SUCCESS;
++}
++
++// An independent, unpaced demux pass collects only text subtitle streams.
++// Reusing VLC's demuxers preserves its track IDs, edit lists and subtitle decoders.
++struct Collector
++{
++    es_out_t out;
++    vlc_object_t *owner;
++    std::vector<std::unique_ptr<Track>> tracks;
++    int next_id;
++    bool failed = false;
++
++    Collector(vlc_object_t *obj, int first_id) : owner(obj), next_id(first_id)
++    {
++        out.p_sys = reinterpret_cast<es_out_sys_t *>(this);
++        out.pf_add = Add;
++        out.pf_send = Send;
++        out.pf_del = Del;
++        out.pf_control = Control;
++        out.pf_destroy = Destroy;
++    }
++
++    static es_out_id_t *Add(es_out_t *out, const es_format_t *fmt)
++    {
++        Collector *self = reinterpret_cast<Collector *>(out->p_sys);
++        try
++        {
++            std::unique_ptr<Track> track(new Track(fmt, fmt->i_id < 0 ? self->next_id : fmt->i_id));
++            ++self->next_id;
++            if (fmt->i_cat == VIDEO_ES && fmt->video.i_frame_rate && fmt->video.i_frame_rate_base)
++                var_SetFloat(self->owner, "sub-original-fps",
++                             double(fmt->video.i_frame_rate) / fmt->video.i_frame_rate_base);
++            if (fmt->i_cat == SPU_ES && Supported(fmt->i_codec))
++            {
++                track->decoder = static_cast<decoder_t *>(vlc_object_create(self->owner, sizeof(decoder_t)));
++                if (!track->decoder)
++                    return NULL;
++                decoder_t *dec = track->decoder;
++                es_format_Copy(&dec->fmt_in, fmt);
++                es_format_Init(&dec->fmt_out, SPU_ES, 0);
++                dec->b_frame_drop_allowed = false;
++                dec->pf_spu_buffer_new = NewSubpicture;
++                dec->pf_queue_sub = QueueSubpicture;
++                dec->p_queue_ctx = track.get();
++                dec->p_module = module_need(dec, "spu decoder", "$codec", false);
++            }
++            es_out_id_t *id = reinterpret_cast<es_out_id_t *>(track.get());
++            self->tracks.push_back(std::move(track));
++            return id;
++        }
++        catch (const std::bad_alloc &)
++        {
++            self->failed = true;
++            return NULL;
++        }
++    }
++
++    static int Send(es_out_t *, es_out_id_t *id, block_t *block)
++    {
++        Track *track = reinterpret_cast<Track *>(id);
++        if (track->decoder && track->decoder->p_module && !track->failed)
++            return track->decoder->pf_decode(track->decoder, block);
++        block_Release(block);
++        return VLC_SUCCESS;
++    }
++
++    static void Del(es_out_t *, es_out_id_t *) {} // Keep collected cues after demux closes.
++    static void Destroy(es_out_t *) {}
++    static int Control(es_out_t *, int query, va_list args)
++    {
++        switch (query)
++        {
++            case ES_OUT_GET_ES_STATE:
++            {
++                Track *track = reinterpret_cast<Track *>(va_arg(args, es_out_id_t *));
++                *va_arg(args, bool *) = track && track->decoder && track->decoder->p_module;
++                return VLC_SUCCESS;
++            }
++            case ES_OUT_GET_EMPTY:
++                *va_arg(args, bool *) = true;
++                return VLC_SUCCESS;
++            case ES_OUT_SET_PCR:
++            case ES_OUT_SET_GROUP_PCR:
++            case ES_OUT_RESET_PCR:
++            case ES_OUT_SET_ES:
++            case ES_OUT_SET_ES_DEFAULT:
++            case ES_OUT_SET_ES_STATE:
++            case ES_OUT_SET_GROUP:
++            case ES_OUT_SET_GROUP_META:
++            case ES_OUT_SET_META:
++            case ES_OUT_SET_NEXT_DISPLAY_TIME:
++                return VLC_SUCCESS;
++            default:
++                return VLC_EGENERIC;
++        }
++    }
++};
++
++struct CaptionAsset
++{
++    httpd_url_t *endpoint = NULL;
++    std::string path;
++    std::string body;
++    ~CaptionAsset() { if (endpoint) httpd_UrlDelete(endpoint); }
++
++    static int Serve(httpd_callback_sys_t *data, httpd_client_t *,
++                     httpd_message_t *answer, const httpd_message_t *query)
++    {
++        if (!answer || !query)
++            return VLC_SUCCESS;
++        CaptionAsset *self = reinterpret_cast<CaptionAsset *>(data);
++        answer->i_proto = HTTPD_PROTO_HTTP;
++        answer->i_version = 1;
++        answer->i_type = HTTPD_MSG_ANSWER;
++        answer->i_status = query->i_type == HTTPD_MSG_OPTIONS ? 204 : 200;
++        const char *origin = httpd_MsgGet(query, "Origin");
++        httpd_MsgAdd(answer, "Access-Control-Allow-Origin", "%s", origin && *origin ? origin : "https://www.gstatic.com");
++        httpd_MsgAdd(answer, "Vary", "Origin");
++        httpd_MsgAdd(answer, "Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
++        httpd_MsgAdd(answer, "Access-Control-Allow-Headers", "Range, Content-Type, Accept-Encoding");
++        const char *private_network = httpd_MsgGet(query, "Access-Control-Request-Private-Network");
++        if (private_network && !strcmp(private_network, "true"))
++            httpd_MsgAdd(answer, "Access-Control-Allow-Private-Network", "true");
++        httpd_MsgAdd(answer, "Content-Type", "text/vtt; charset=utf-8");
++        httpd_MsgAdd(answer, "Cache-Control", "no-store");
++        httpd_MsgAdd(answer, "Connection", "close");
++        httpd_MsgAdd(answer, "Content-Length", "%zu", query->i_type == HTTPD_MSG_OPTIONS ? 0 : self->body.size());
++        if (query->i_type == HTTPD_MSG_GET)
++        {
++            answer->p_body = static_cast<uint8_t *>(malloc(self->body.size()));
++            if (!answer->p_body)
++            {
++                answer->i_status = 500;
++                return VLC_ENOMEM;
++            }
++            memcpy(answer->p_body, self->body.data(), self->body.size());
++            answer->i_body = self->body.size();
++        }
++        return VLC_SUCCESS;
++    }
++};
++}
++
++struct ChromecastSubtitles::Impl
++{
++    vlc_object_t *owner;
++    httpd_host_t *host;
++    std::string root;
++    vlc_mutex_t lock;
++    input_item_t *item = NULL;
++    std::set<std::string> scanned;
++    std::vector<std::unique_ptr<Track>> tracks;
++    std::deque<std::unique_ptr<CaptionAsset>> assets;
++    Track *selected = NULL;
++    int next_id = 0;
++    unsigned generation = 0;
++
++    Impl(vlc_object_t *obj, httpd_host_t *server, const std::string &prefix)
++        : owner(obj), host(server), root(prefix)
++    {
++        vlc_mutex_init(&lock);
++        var_Create(owner, "sub-original-fps", VLC_VAR_FLOAT);
++    }
++    ~Impl()
++    {
++        if (item) input_item_Release(item);
++        var_Destroy(owner, "sub-original-fps");
++        vlc_mutex_destroy(&lock);
++    }
++
++    void Load(const std::string &uri, bool external)
++    {
++        if (uri.compare(0, 7, "file://") != 0 || !scanned.insert(uri).second)
++            return;
++        Collector collector(owner, next_id);
++        stream_t *stream = vlc_stream_NewURL(owner, uri.c_str());
++        if (!stream)
++            return;
++        const char *extension = strrchr(uri.c_str(), '.');
++        const bool plain_text = extension && (!strcasecmp(extension, ".srt") || !strcasecmp(extension, ".sub"));
++        demux_t *demux = demux_New(owner, plain_text ? "subtitle" : "any",
++                                  uri.c_str() + 7, stream, &collector.out);
++        if (!demux)
++        {
++            vlc_stream_Delete(stream);
++            return;
++        }
++        // Subtitle-only demuxers otherwise wait for the parent's playback clock.
++        demux_Control(demux, DEMUX_SET_NEXT_DEMUX_TIME, INT64_MAX);
++        const vlc_tick_t deadline = mdate() + 10 * CLOCK_FREQ;
++        int status = VLC_DEMUXER_SUCCESS;
++        while (status == VLC_DEMUXER_SUCCESS && !collector.failed && !vlc_killed() && mdate() < deadline)
++            status = demux_Demux(demux);
++        demux_Delete(demux);
++        next_id = collector.next_id;
++        if (status != VLC_DEMUXER_EOF || collector.failed)
++        {
++            msg_Warn(owner, "Native subtitle scan did not finish; ignoring incomplete captions");
++            return;
++        }
++        for (auto &track : collector.tracks)
++        {
++            if (track->failed || track->cues.empty())
++                continue;
++            track->external = external;
++            msg_Dbg(owner, "Prepared %zu native subtitle cues for track %d", track->cues.size(), track->format.i_id);
++            tracks.push_back(std::move(track));
++        }
++    }
++
++    void Refresh()
++    {
++        if (!item) return;
++        char *uri = input_item_GetURI(item);
++        if (uri) { std::string source(uri); free(uri); Load(source, false); }
++        std::vector<std::string> slaves;
++        {
++            vlc_mutex_locker locker(&item->lock);
++            for (int i = 0; i < item->i_slaves; ++i)
++                if (item->pp_slaves[i]->i_type == SLAVE_TYPE_SPU)
++                    slaves.push_back(item->pp_slaves[i]->psz_uri);
++        }
++        for (const auto &slave : slaves)
++            Load(slave, true);
++    }
++};
++
++ChromecastSubtitles::ChromecastSubtitles(vlc_object_t *owner, httpd_host_t *host,
++                                       const std::string &root)
++    : impl(new Impl(owner, host, root)) {}
++ChromecastSubtitles::~ChromecastSubtitles() = default;
++
++void ChromecastSubtitles::SetInput(input_item_t *item)
++{
++    vlc_mutex_locker locker(&impl->lock);
++    if (impl->item == item) return;
++    if (item) input_item_Hold(item);
++    if (impl->item) input_item_Release(impl->item);
++    impl->item = item;
++    impl->selected = NULL;
++    impl->tracks.clear();
++    impl->scanned.clear();
++    impl->next_id = 0;
++    impl->Refresh();
++}
++
++bool ChromecastSubtitles::Select(const es_format_t *format)
++{
++    vlc_mutex_locker locker(&impl->lock);
++    Track *selected = NULL;
++    if (format && Supported(format->i_codec))
++    {
++        impl->Refresh();
++        for (const auto &track : impl->tracks)
++            if (track->format.i_id == format->i_id && track->format.i_codec == format->i_codec)
++                selected = track.get();
++        if (!selected)
++            msg_Warn(impl->owner, "No complete native captions for selected subtitle track %d", format->i_id);
++    }
++    const bool changed = impl->selected != selected;
++    impl->selected = selected;
++    return changed;
++}
++
++unsigned ChromecastSubtitles::ActiveTrack()
++{
++    vlc_mutex_locker locker(&impl->lock);
++    for (size_t i = 0; i < impl->tracks.size(); ++i)
++        if (impl->tracks[i].get() == impl->selected)
++            return i + 1;
++    return 0;
++}
++
++bool ChromecastSubtitles::SelectId(int source_id)
++{
++    vlc_mutex_locker locker(&impl->lock);
++    if (source_id == -SPU_ES)
++    {
++        impl->selected = NULL;
++        return true;
++    }
++    impl->Refresh();
++    for (const auto &track : impl->tracks)
++        if (track->format.i_id == source_id)
++        {
++            impl->selected = track.get();
++            return true;
++        }
++    return false;
++}
++
++std::vector<ChromecastSubtitleTrack> ChromecastSubtitles::Publish(const std::string &server, vlc_tick_t origin)
++{
++    vlc_mutex_locker locker(&impl->lock);
++    std::vector<ChromecastSubtitleTrack> result;
++    for (size_t i = 0; i < impl->tracks.size(); ++i)
++    {
++        std::unique_ptr<CaptionAsset> asset(new CaptionAsset);
++        asset->path = impl->root + "-captions-" + std::to_string(++impl->generation) + ".vtt";
++        asset->body = chromecast::Render(impl->tracks[i]->cues, origin);
++        if (asset->body.size() > MAX_CAPTION_BYTES) continue;
++        asset->endpoint = httpd_UrlNew(impl->host, asset->path.c_str(), NULL, NULL);
++        if (!asset->endpoint) continue;
++        for (int method : { HTTPD_MSG_GET, HTTPD_MSG_HEAD, HTTPD_MSG_OPTIONS })
++            httpd_UrlCatch(asset->endpoint, method, CaptionAsset::Serve,
++                          reinterpret_cast<httpd_callback_sys_t *>(asset.get()));
++        const es_format_t &format = impl->tracks[i]->format;
++        result.push_back({ static_cast<unsigned>(i + 1), server + asset->path,
++            format.psz_language ? format.psz_language : "und",
++            format.psz_description ? format.psz_description : "Subtitles" });
++        impl->assets.push_back(std::move(asset));
++    }
++    // Retain one previous LOAD's immutable assets for requests already in flight.
++    while (impl->assets.size() > 2 * impl->tracks.size()) impl->assets.pop_front();
++    msg_Dbg(impl->owner, "Published %zu native caption tracks at origin %.3fs", result.size(), origin / double(CLOCK_FREQ));
++    return result;
++}
+diff --git a/modules/stream_out/chromecast/chromecast_subtitles.h b/modules/stream_out/chromecast/chromecast_subtitles.h
+new file mode 100644
+index 0000000000..83bee2a3a4
+--- /dev/null
++++ b/modules/stream_out/chromecast/chromecast_subtitles.h
+@@ -0,0 +1,42 @@
++/*****************************************************************************
++ * chromecast_subtitles.h: native text subtitles for local Cast playback
++ *****************************************************************************
++ * Copyright (C) 2026 VLC authors and VideoLAN
++ * Licensed under the GNU Lesser General Public License, version 2.1 or later.
++ *****************************************************************************/
++#ifndef VLC_CHROMECAST_SUBTITLES_H
++#define VLC_CHROMECAST_SUBTITLES_H
++
++#include <vlc_common.h>
++#include <vlc_es.h>
++#include <vlc_httpd.h>
++#include <vlc_input_item.h>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct ChromecastSubtitleTrack
++{
++    unsigned id;
++    std::string url;
++    std::string language;
++    std::string name;
++};
++
++class ChromecastSubtitles
++{
++public:
++    ChromecastSubtitles(vlc_object_t *, httpd_host_t *, const std::string &root);
++    ~ChromecastSubtitles();
++    void SetInput(input_item_t *);
++    bool Select(const es_format_t *);
++    bool SelectId(int source_id);
++    unsigned ActiveTrack();
++    std::vector<ChromecastSubtitleTrack> Publish(const std::string &server, vlc_tick_t origin);
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl;
++};
++
++#endif
+diff --git a/modules/stream_out/chromecast/chromecast_webvtt.hpp b/modules/stream_out/chromecast/chromecast_webvtt.hpp
+new file mode 100644
+index 0000000000..9f6c39f0f8
+--- /dev/null
++++ b/modules/stream_out/chromecast/chromecast_webvtt.hpp
+@@ -0,0 +1,85 @@
++/*****************************************************************************
++ * chromecast_webvtt.hpp: immutable native caption documents for Google Cast
++ *****************************************************************************
++ * Copyright (C) 2026 VLC authors and VideoLAN
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Lesser General Public License for more details.
++ *****************************************************************************/
++
++#ifndef VLC_CHROMECAST_WEBVTT_HPP
++#define VLC_CHROMECAST_WEBVTT_HPP
++
++#include <algorithm>
++#include <cstdint>
++#include <iomanip>
++#include <locale>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace chromecast
++{
++struct Cue
++{
++    int64_t start;
++    int64_t end;
++    std::string text;
++};
++
++inline std::string EscapeText(const std::string &text)
++{
++    std::string result;
++    for (char c : text)
++        switch (c)
++        {
++            case '&': result += "&amp;"; break;
++            case '<': result += "&lt;"; break;
++            case '>': result += "&gt;"; break;
++            case '\r': break;
++            case '\0': break;
++            default: result += c;
++        }
++    // Blank lines terminate WebVTT cues. Preserve visual line breaks without
++    // letting subtitle content introduce a new cue or a header.
++    for (size_t i = 0; (i = result.find("\n\n", i)) != std::string::npos; i += 3)
++        result.insert(i + 1, "\xe2\x80\x8b");
++    return result;
++}
++
++inline std::string Timestamp(int64_t time)
++{
++    const int64_t ms = std::max<int64_t>(0, time) / 1000;
++    std::ostringstream out;
++    out.imbue(std::locale::classic());
++    out << std::setfill('0') << std::setw(2) << ms / 3600000 << ':'
++        << std::setw(2) << ms / 60000 % 60 << ':'
++        << std::setw(2) << ms / 1000 % 60 << '.' << std::setw(3) << ms % 1000;
++    return out.str();
++}
++
++inline std::string Render(const std::vector<Cue> &cues, int64_t origin)
++{
++    std::string result = "WEBVTT\n\n";
++    for (const Cue &cue : cues)
++    {
++        if (cue.end <= origin || cue.end <= cue.start || cue.text.empty())
++            continue;
++        const int64_t start = std::max<int64_t>(0, cue.start - origin);
++        const int64_t end = cue.end - origin;
++        if (end / 1000 <= start / 1000)
++            continue;
++        result += Timestamp(start) + " --> " + Timestamp(end) + '\n'
++               + EscapeText(cue.text) + "\n\n";
++    }
++    return result;
++}
++}
++
++#endif
+diff --git a/test/Makefile.am b/test/Makefile.am
+index c075bc8616..ff9e7a7c7e 100644
+--- a/test/Makefile.am
++++ b/test/Makefile.am
+@@ -39,6 +39,10 @@ check_PROGRAMS = \
+ 
+ if ENABLE_SOUT
+ check_PROGRAMS += test_modules_tls
++check_PROGRAMS += test_modules_chromecast_webvtt
++if BUILD_CHROMECAST
++check_PROGRAMS += test_modules_chromecast_subtitles
++endif
+ endif
+ if UPDATE_CHECK
+ check_PROGRAMS += test_src_crypto_update
+@@ -58,6 +62,9 @@ EXTRA_PROGRAMS = \
+ 
+ #check_DATA = samples/test.sample samples/meta.sample
+ EXTRA_DIST = \
++	samples/chromecast.srt \
++	modules/stream_out/chromecast_receiver.py \
++	modules/stream_out/chromecast_timing.py \
+ 	samples/certs/certkey.pem \
+ 	samples/empty.voc \
+ 	samples/image.jpg \
+@@ -136,6 +143,12 @@ test_modules_keystore_SOURCES = modules/keystore/test.c
+ test_modules_keystore_LDADD = $(LIBVLCCORE) $(LIBVLC)
+ test_modules_tls_SOURCES = modules/misc/tls.c
+ test_modules_tls_LDADD = $(LIBVLCCORE) $(LIBVLC)
++test_modules_chromecast_webvtt_SOURCES = modules/stream_out/chromecast_webvtt.cpp
++test_modules_chromecast_subtitles_SOURCES = modules/stream_out/chromecast_subtitles.cpp \
++    ../modules/stream_out/chromecast/chromecast_subtitles.cpp
++test_modules_chromecast_subtitles_CPPFLAGS = $(AM_CPPFLAGS) -DSRCDIR=\"$(srcdir)\" \
++    -DMODULE_STRING=\"chromecast_subtitles_test\"
++test_modules_chromecast_subtitles_LDADD = $(LIBVLCCORE) $(LIBVLC) $(SOCKET_LIBS)
+ test_modules_demux_libmp4_LDADD = $(LIBVLCCORE) $(LIBVLC) $(LIBM)
+ if HAVE_ZLIB
+ test_modules_demux_libmp4_LDADD += -lz
+diff --git a/test/modules/stream_out/chromecast_receiver.py b/test/modules/stream_out/chromecast_receiver.py
+new file mode 100644
+index 0000000000..7f52f63e61
+--- /dev/null
++++ b/test/modules/stream_out/chromecast_receiver.py
+@@ -0,0 +1,381 @@
++#!/usr/bin/env python3
++"""Exercise VLC's real Cast sender against a loopback-only TLS receiver.
++
++Usage: python3 chromecast_receiver.py BUILD_DIRECTORY_OR_APP VIDEO_FILE [FFMPEG]
++Uses Python's standard library plus FFmpeg for the captured frame checks.
++No discovery or physical receiver access. Use a copy-compatible H.264 movie
++with an embedded text track, distinct frames and dialogue after two minutes.
++"""
++
++import asyncio
++import ctypes
++import json
++import os
++import socket
++import ssl
++import struct
++import sys
++import tempfile
++import time
++from pathlib import Path
++from urllib.parse import urlsplit
++
++from chromecast_timing import check_sync
++
++
++def varint(value):
++    result = bytearray()
++    while value > 127:
++        result.append((value & 127) | 128)
++        value >>= 7
++    return bytes(result) + bytes([value])
++
++
++def field(number, value):
++    if isinstance(value, int):
++        return varint(number << 3) + varint(value)
++    if isinstance(value, str):
++        value = value.encode()
++    return varint((number << 3) | 2) + varint(len(value)) + value
++
++
++def envelope(namespace, payload, binary=False):
++    return b"".join(
++        [
++            field(1, 0),
++            field(2, "receiver-0"),
++            field(3, "sender-vlc"),
++            field(4, namespace),
++            field(5, int(binary)),
++            field(7 if binary else 6, payload),
++        ]
++    )
++
++
++def decode(data):
++    position = 0
++
++    def integer():
++        nonlocal position
++        value = shift = 0
++        while True:
++            byte = data[position]
++            position += 1
++            value |= (byte & 127) << shift
++            if byte < 128:
++                return value
++            shift += 7
++
++    fields = {}
++    while position < len(data):
++        tag = integer()
++        if tag & 7 == 0:
++            value = integer()
++        elif tag & 7 == 2:
++            size = integer()
++            value = data[position : position + size]
++            position += size
++        else:
++            raise ValueError("Unexpected protobuf wire type")
++        fields[tag >> 3] = value
++    return fields
++
++
++def free_port():
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++class Receiver:
++    def __init__(self):
++        self.loads = []
++        self.captions = []
++        self.video_samples = []
++        self.tasks = []
++        self.active = []
++        self.state = "PAUSED"
++        self.session = 0
++        self.started = time.monotonic()
++        self.position = 0.0
++        self.errors = []
++        self.writer = None
++
++    async def send(self, namespace, payload, binary=False):
++        if not binary:
++            payload = json.dumps(payload)
++        data = envelope(namespace, payload, binary)
++        self.writer.write(struct.pack("!I", len(data)) + data)
++        await self.writer.drain()
++
++    async def status(self, request_id):
++        await self.send(
++            "urn:x-cast:com.google.cast.media",
++            {
++                "type": "MEDIA_STATUS",
++                "requestId": request_id,
++                "status": [
++                    {
++                        "mediaSessionId": self.session,
++                        "playerState": self.state,
++                        "currentTime": self.position
++                        + (time.monotonic() - self.started if self.state == "PLAYING" else 0),
++                        "supportedMediaCommands": 15,
++                        "activeTrackIds": self.active,
++                    }
++                ],
++            },
++        )
++
++    async def fetch(self, url, video=False):
++        parsed = urlsplit(url)
++        assert parsed.hostname == "127.0.0.1", "Test must never contact a physical receiver"
++        reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
++        try:
++            writer.write(
++                (
++                    f"GET {parsed.path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++                    "Origin: https://www.gstatic.com\r\nConnection: close\r\n\r\n"
++                ).encode()
++            )
++            await writer.drain()
++            headers = await reader.readuntil(b"\r\n\r\n")
++            assert b" 200 " in headers.split(b"\r\n", 1)[0], headers
++            if not video:
++                assert b"Access-Control-Allow-Origin: https://www.gstatic.com" in headers
++                body = await reader.read()
++                assert body.startswith(b"WEBVTT\n\n") and b" --> " in body
++                self.captions.append((url, body))
++            else:
++                sample = bytearray()
++                self.video_samples.append(sample)
++                while chunk := await reader.read(65536):
++                    if len(sample) < 12_000_000:
++                        sample.extend(chunk)
++                    await asyncio.sleep(0.01)
++        except (ConnectionError, asyncio.IncompleteReadError):
++            if not video:
++                raise
++        finally:
++            writer.close()
++            await writer.wait_closed()
++
++    async def connection(self, reader, writer):
++        self.writer = writer
++        try:
++            while True:
++                size = struct.unpack("!I", await reader.readexactly(4))[0]
++                message = decode(await reader.readexactly(size))
++                namespace = message[4].decode()
++                if namespace.endswith("deviceauth"):
++                    await self.send(namespace, b"\x12\x04\x0a\x00\x12\x00", True)
++                    continue
++                payload = json.loads(message.get(6, b"{}"))
++                command = payload.get("type")
++                request_id = payload.get("requestId", 0)
++                if namespace.endswith("heartbeat") and command == "PING":
++                    await self.send(namespace, {"type": "PONG"})
++                elif namespace.endswith("receiver") and command in {"GET_STATUS", "LAUNCH"}:
++                    await self.send(
++                        namespace,
++                        {
++                            "type": "RECEIVER_STATUS",
++                            "requestId": request_id,
++                            "status": {
++                                "applications": [
++                                    {
++                                        "appId": "CC1AD845",
++                                        "transportId": "test-app",
++                                        "sessionId": "test-session",
++                                        "namespaces": [
++                                            {"name": "urn:x-cast:com.google.cast.media"}
++                                        ],
++                                    }
++                                ]
++                            },
++                        },
++                    )
++                elif namespace.endswith("media"):
++                    if command == "LOAD":
++                        media = payload["media"]
++                        assert media["tracks"], "LOAD omitted native subtitle tracks"
++                        self.loads.append(payload)
++                        self.active = payload["activeTrackIds"]
++                        self.session += 1
++                        self.state = "PLAYING"
++                        self.started = time.monotonic()
++                        self.position = 0.0
++                        await self.status(request_id)
++                        for track in media["tracks"]:
++                            assert (
++                                track["type"] == "TEXT" and track["trackContentType"] == "text/vtt"
++                            )
++                            self.tasks.append(
++                                asyncio.create_task(self.fetch(track["trackContentId"]))
++                            )
++                        self.tasks.append(asyncio.create_task(self.fetch(media["contentId"], True)))
++                    elif command in {"PLAY", "PAUSE", "GET_STATUS", "EDIT_TRACKS_INFO", "STOP"}:
++                        if command == "PLAY":
++                            self.started = time.monotonic()
++                            self.state = "PLAYING"
++                        elif command == "PAUSE":
++                            self.position += time.monotonic() - self.started
++                            self.state = "PAUSED"
++                        elif command == "EDIT_TRACKS_INFO":
++                            self.active = payload["activeTrackIds"]
++                        elif command == "STOP":
++                            self.state = "IDLE"
++                        await self.status(request_id)
++        except (asyncio.IncompleteReadError, ConnectionError):
++            pass
++        except Exception as exc:
++            self.errors.append(exc)
++        finally:
++            writer.close()
++            await writer.wait_closed()
++
++    async def until(self, predicate):
++        async with asyncio.timeout(15):
++            while not predicate():
++                if self.errors:
++                    raise self.errors[0]
++                await asyncio.sleep(0.05)
++
++
++async def main():
++    build = Path(sys.argv[1]).resolve()
++    video = Path(sys.argv[2]).resolve()
++    source = Path(__file__).resolve().parents[3]
++    artifacts = Path(tempfile.mkdtemp(prefix="vlc-cast-test-"))
++    print(f"Test artifacts: {artifacts}", flush=True)
++    if build.suffix == ".app":
++        runtime = build / "Contents/MacOS"
++        os.environ["VLC_PLUGIN_PATH"] = str(runtime / "plugins")
++        core_library = runtime / "lib/libvlccore.dylib"
++        player_library = runtime / "lib/libvlc.dylib"
++    else:
++        os.environ["VLC_PLUGIN_PATH"] = str(build / "modules")
++        core_library = build / "src/.libs/libvlccore.dylib"
++        player_library = build / "lib/.libs/libvlc.dylib"
++    ctypes.CDLL(str(core_library), mode=ctypes.RTLD_GLOBAL)
++    vlc = ctypes.CDLL(str(player_library))
++
++    def api(name, result, *parameters):
++        function = getattr(vlc, "libvlc_" + name)
++        function.restype = result
++        function.argtypes = parameters
++        return function
++
++    ptr = ctypes.c_void_p
++    new = api("new", ptr, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p))
++    release = api("release", None, ptr)
++    media_new = api("media_new_path", ptr, ptr, ctypes.c_char_p)
++    option = api("media_add_option", None, ptr, ctypes.c_char_p)
++    media_release = api("media_release", None, ptr)
++    player_new = api("media_player_new_from_media", ptr, ptr)
++    play = api("media_player_play", ctypes.c_int, ptr)
++    pause = api("media_player_set_pause", None, ptr, ctypes.c_int)
++    seek = api("media_player_set_time", None, ptr, ctypes.c_longlong)
++    stop = api("media_player_stop", None, ptr)
++    get_subtitle = api("video_get_spu", ctypes.c_int, ptr)
++    set_subtitle = api("video_set_spu", ctypes.c_int, ptr, ctypes.c_int)
++    player_release = api("media_player_release", None, ptr)
++    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++    tls.load_cert_chain(source / "test/samples/certs/certkey.pem")
++    receiver = Receiver()
++    server = await asyncio.start_server(receiver.connection, "127.0.0.1", 0, ssl=tls)
++    cast_port = server.sockets[0].getsockname()[1]
++    arguments = [
++        b"--ignore-config",
++        b"--no-media-library",
++        b"--no-metadata-network-access",
++        b"--aout=adummy",
++        b"--vout=vdummy",
++        b"-vv",
++    ]
++    instance = new(len(arguments), (ctypes.c_char_p * len(arguments))(*arguments))
++    assert instance
++    media = media_new(instance, os.fsencode(video))
++    assert media
++    option(
++        media, f"sout=#chromecast{{ip=127.0.0.1,port={cast_port},http-port={free_port()}}}".encode()
++    )
++    option(media, b"demux-filter=cc_demux")
++    option(media, b"sub-track=0")
++    option(media, b"sout-chromecast-show-perf-warning=0")
++    player = player_new(media)
++    media_release(media)
++    try:
++        assert await asyncio.to_thread(play, player) == 0
++        await receiver.until(
++            lambda: (
++                receiver.loads
++                and receiver.captions
++                and receiver.active
++                and receiver.state == "PLAYING"
++                and receiver.video_samples
++                and len(receiver.video_samples[0]) >= 4_000_000
++            )
++        )
++        print("Initial native subtitle LOAD and activation passed", flush=True)
++        await asyncio.to_thread(pause, player, 1)
++        await receiver.until(lambda: receiver.state == "PAUSED")
++        assert receiver.active
++        subtitle_id = get_subtitle(player)
++        assert subtitle_id >= 0
++        assert await asyncio.to_thread(set_subtitle, player, -1) == 0
++        await receiver.until(lambda: not receiver.active)
++        assert receiver.state == "PAUSED" and len(receiver.loads) == 1
++        assert await asyncio.to_thread(set_subtitle, player, subtitle_id) == 0
++        await receiver.until(lambda: bool(receiver.active))
++        assert receiver.state == "PAUSED" and len(receiver.loads) == 1
++        print("Subtitle toggle while paused did not reload or resume video", flush=True)
++        await asyncio.sleep(1)
++        await asyncio.to_thread(pause, player, 0)
++        await receiver.until(lambda: receiver.state == "PLAYING")
++        print("Pause/resume retained native subtitles", flush=True)
++        await receiver.until(lambda: len(receiver.video_samples[0]) >= 12_000_000)
++        initial = receiver.captions[0][1]
++        await asyncio.to_thread(seek, player, 120000)
++        await receiver.until(
++            lambda: (
++                len(receiver.loads) >= 2
++                and len(receiver.captions) >= 2
++                and len(receiver.video_samples) >= 2
++                and len(receiver.video_samples[1]) >= 2_000_000
++            )
++        )
++        assert receiver.loads[-1]["activeTrackIds"]
++        assert receiver.captions[-1][1] != initial
++        assert receiver.captions[-1][0] != receiver.captions[0][0]
++        print("Seek reload published new captions with changed timestamps", flush=True)
++    finally:
++        for index, sample in enumerate(receiver.video_samples):
++            if sample:
++                (artifacts / f"sample-{index}.mkv").write_bytes(sample)
++        for index, (_, body) in enumerate(receiver.captions):
++            (artifacts / f"captions-{index}.vtt").write_bytes(body)
++        await asyncio.to_thread(stop, player)
++        player_release(player)
++        release(instance)
++        for task in receiver.tasks:
++            task.cancel()
++        await asyncio.gather(*receiver.tasks, return_exceptions=True)
++        server.close()
++        await server.wait_closed()
++    if receiver.errors:
++        raise receiver.errors[0]
++    await check_sync(sys.argv[3] if len(sys.argv) > 3 else "ffmpeg", video, artifacts)
++    parsed = urlsplit(receiver.loads[-1]["media"]["contentId"])
++    try:
++        reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
++    except ConnectionError:
++        print("Playback cleanup closed the local media server", flush=True)
++    else:
++        writer.close()
++        await writer.wait_closed()
++        raise AssertionError("Media server survived playback cleanup")
++
++
++if __name__ == "__main__":
++    asyncio.run(main())
+diff --git a/test/modules/stream_out/chromecast_subtitles.cpp b/test/modules/stream_out/chromecast_subtitles.cpp
+new file mode 100644
+index 0000000000..d5fd9ad020
+--- /dev/null
++++ b/test/modules/stream_out/chromecast_subtitles.cpp
+@@ -0,0 +1,145 @@
++/* Native Cast caption extraction and HTTP regression test. LGPL 2.1 or later. */
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++#undef NDEBUG
++#include <cassert>
++#include <fstream>
++#include <iostream>
++#include <vlc/vlc.h>
++#include "../../../lib/libvlc_internal.h"
++#include <vlc_common.h>
++#include <vlc_httpd.h>
++#include <vlc_input_item.h>
++#include <vlc_stream.h>
++#include <vlc_url.h>
++#include "../../../modules/stream_out/chromecast/chromecast_subtitles.h"
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <unistd.h>
++
++const char vlc_module_name[] = "chromecast_subtitles_test";
++
++static std::string Fetch(vlc_object_t *owner, const std::string &url)
++{
++    stream_t *stream = vlc_stream_NewURL(owner, url.c_str());
++    assert(stream);
++    std::string result;
++    char buffer[4096];
++    ssize_t length;
++    while ((length = vlc_stream_Read(stream, buffer, sizeof(buffer))) > 0)
++        result.append(buffer, length);
++    assert(length == 0);
++    vlc_stream_Delete(stream);
++    return result;
++}
++
++static std::string Request(unsigned port, const std::string &url, const char *method)
++{
++    const size_t path_start = url.find('/', url.find("://") + 3);
++    std::string request = std::string(method) + ' ' + url.substr(path_start)
++        + " HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://www.gstatic.com\r\n"
++          "Access-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: Range\r\n"
++          "Access-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n";
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    assert(fd >= 0);
++    sockaddr_in address = {};
++    address.sin_family = AF_INET;
++    address.sin_port = htons(port);
++    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    assert(connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
++    size_t sent = 0;
++    while (sent < request.size())
++    {
++        ssize_t count = write(fd, request.data() + sent, request.size() - sent);
++        assert(count > 0);
++        sent += count;
++    }
++    std::string result;
++    char buffer[4096];
++    ssize_t count;
++    while ((count = read(fd, buffer, sizeof(buffer))) > 0) result.append(buffer, count);
++    assert(count == 0);
++    close(fd);
++    return result;
++}
++
++int main(int argc, char **argv)
++{
++    alarm(30);
++    setenv("VLC_PLUGIN_PATH", "../modules", 1);
++    const char *options[] = { "--ignore-config", "--no-media-library", "--no-stats", "--no-video", "--no-audio" };
++    libvlc_instance_t *instance = libvlc_new(sizeof(options) / sizeof(options[0]), options);
++    assert(instance);
++    vlc_object_t *owner = VLC_OBJECT(instance->p_libvlc_int);
++    int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
++    assert(socket_fd >= 0);
++    sockaddr_in address = {};
++    address.sin_family = AF_INET;
++    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    assert(bind(socket_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0);
++    socklen_t size = sizeof(address);
++    assert(getsockname(socket_fd, reinterpret_cast<sockaddr *>(&address), &size) == 0);
++    unsigned port = ntohs(address.sin_port);
++    close(socket_fd);
++    var_Create(owner, "http-host", VLC_VAR_STRING);
++    var_SetString(owner, "http-host", "127.0.0.1");
++    var_Create(owner, "http-port", VLC_VAR_INTEGER);
++    var_SetInteger(owner, "http-port", port);
++    httpd_host_t *host = vlc_http_HostNew(owner);
++    assert(host);
++    std::string server = "http://127.0.0.1:" + std::to_string(port);
++    {
++        ChromecastSubtitles subtitles(owner, host, "/test-native");
++        const char *file = argc > 1 ? argv[1] : SRCDIR "/samples/chromecast.srt";
++        char *uri = vlc_path2uri(file, NULL);
++        assert(uri);
++        input_item_t *item = input_item_New(uri, "caption test");
++        free(uri);
++        subtitles.SetInput(item);
++        input_item_Release(item);
++        const auto tracks = subtitles.Publish(server, 0);
++        assert(!tracks.empty());
++        if (argc == 1)
++        {
++            es_format_t format;
++            es_format_Init(&format, SPU_ES, VLC_CODEC_SUBT);
++            format.i_id = 0;
++            assert(subtitles.Select(&format));
++            assert(subtitles.ActiveTrack() == tracks[0].id);
++            assert(subtitles.Select(NULL));
++            assert(subtitles.ActiveTrack() == 0);
++            assert(subtitles.Select(&format));
++            es_format_Clean(&format);
++        }
++        const auto original = Fetch(owner, tracks[0].url);
++        assert(original.compare(0, 8, "WEBVTT\n\n") == 0);
++        assert(original.find(" --> ") != std::string::npos);
++        const auto preflight = Request(port, tracks[0].url, "OPTIONS");
++        assert(preflight.find("HTTP/1.1 204") == 0);
++        assert(preflight.find("Access-Control-Allow-Origin: https://www.gstatic.com") != std::string::npos);
++        assert(preflight.find("Access-Control-Allow-Private-Network: true") != std::string::npos);
++        const auto generic = Request(port, server + "/unregistered", "OPTIONS");
++        assert(generic.find("HTTP/1.1 200") == 0);
++        assert(generic.find("Access-Control-Allow-Origin") == std::string::npos);
++        const auto head = Request(port, tracks[0].url, "HEAD");
++        assert(head.find("Content-Length: " + std::to_string(original.size())) != std::string::npos);
++        assert(head.find("WEBVTT") == std::string::npos);
++        const auto shifted = subtitles.Publish(server, 5000000);
++        assert(shifted.size() == tracks.size());
++        assert(shifted[0].url != tracks[0].url);
++        assert(Fetch(owner, tracks[0].url) == original);
++        assert(Fetch(owner, shifted[0].url) != original);
++        if (argc > 2)
++        {
++            std::ofstream output(argv[2]);
++            output << original;
++            assert(output.good());
++        }
++        std::cout << "Native caption tracks: " << tracks.size()
++                  << ", WebVTT bytes: " << original.size() << std::endl;
++    }
++    httpd_HostDelete(host);
++    libvlc_release(instance);
++    return 0;
++}
+diff --git a/test/modules/stream_out/chromecast_timing.py b/test/modules/stream_out/chromecast_timing.py
+new file mode 100644
+index 0000000000..08615fcdd4
+--- /dev/null
++++ b/test/modules/stream_out/chromecast_timing.py
+@@ -0,0 +1,128 @@
++"""Compare captured Cast frames and captions with the original local movie."""
++
++import asyncio
++import html
++import re
++import statistics
++from collections import defaultdict
++from pathlib import Path
++
++
++async def ffmpeg_output(ffmpeg, *args):
++    process = await asyncio.create_subprocess_exec(
++        ffmpeg,
++        "-v",
++        "error",
++        *args,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    output, error = await process.communicate()
++    if process.returncode:
++        raise RuntimeError(error.decode(errors="replace")[-2000:])
++    return output.decode()
++
++
++async def frames(ffmpeg, path, start=None, duration=35):
++    options = ["-copyts"] if start is None else ["-ss", str(start)]
++    output = await ffmpeg_output(
++        ffmpeg,
++        *options,
++        "-i",
++        str(path),
++        "-t",
++        str(duration),
++        "-map",
++        "0:v:0",
++        "-vf",
++        "scale=160:68",
++        "-fps_mode",
++        "passthrough",
++        "-f",
++        "framemd5",
++        "-",
++    )
++    timebase = next(
++        line.split(": ", 1)[1] for line in output.splitlines() if line.startswith("#tb 0:")
++    )
++    numerator, denominator = map(int, timebase.split("/"))
++    result = []
++    for line in output.splitlines():
++        if line.startswith("#"):
++            continue
++        fields = line.split(",")
++        if len(fields) == 6:
++            result.append(
++                (int(fields[2]) * numerator / denominator + (start or 0), fields[-1].strip())
++            )
++    return result
++
++
++def captions(text):
++    result = []
++    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
++        match = re.search(r"(?m)^((?:\d+:)?\d{2}:\d{2}\.\d{3}) --> [^\n]+\n(.*)", block, re.S)
++        if not match:
++            continue
++        start = sum(
++            float(part) * 60**power for power, part in enumerate(reversed(match[1].split(":")))
++        )
++        words = " ".join(html.unescape(re.sub(r"<[^>]*>", "", match[2])).split())
++        result.append((start, words))
++    return result
++
++
++async def check_sync(ffmpeg, source, artifacts):
++    source_captions = captions(
++        await ffmpeg_output(
++            ffmpeg,
++            "-i",
++            str(source),
++            "-map",
++            "0:s:0",
++            "-f",
++            "webvtt",
++            "-",
++        )
++    )
++    by_text = defaultdict(list)
++    for start, text in source_captions:
++        by_text[text].append(start)
++    for number, reference_start in [(0, 0), (1, 100)]:
++        reference = await frames(
++            ffmpeg, source, reference_start, duration=80 if number == 0 else 60
++        )
++        captured = await frames(
++            ffmpeg, Path(artifacts) / f"sample-{number}.mkv", duration=60 if number == 0 else 18
++        )
++        by_hash = defaultdict(list)
++        for timestamp, digest in reference:
++            by_hash[digest].append(timestamp)
++        offsets = [
++            by_hash[digest][0] - timestamp
++            for timestamp, digest in captured
++            if len(by_hash[digest]) == 1
++        ]
++        assert len(offsets) >= 5, (
++            "Need copied H.264 video with distinct frames to check synchronization"
++        )
++        assert max(offsets) - min(offsets) < 0.04, "Video clock changed across pause/resume"
++        document = (Path(artifacts) / f"captions-{number}.vtt").read_text()
++        shifts = [
++            by_text[text][0] - start
++            for start, text in captions(document)
++            if start > 0 and len(by_text[text]) == 1
++        ]
++        assert len(shifts) >= 2, (
++            "Need at least two distinct subtitle cues for synchronization check"
++        )
++        origin = statistics.median(offsets)
++        drift = max(abs(shift - origin) for shift in shifts)
++        # Matroska uses millisecond timestamps; the framehash time base can
++        # additionally quantize at a frame boundary. Reject a one-frame drift.
++        assert drift < 0.04, f"Caption/video mismatch on LOAD {number}: {drift:.3f}s"
++        print(
++            f"LOAD {number}: {len(offsets)} matching video frames, "
++            f"{len(shifts)} matching cues, caption drift {drift * 1000:.3f} ms",
++            flush=True,
++        )
+diff --git a/test/modules/stream_out/chromecast_webvtt.cpp b/test/modules/stream_out/chromecast_webvtt.cpp
+new file mode 100644
+index 0000000000..c704073a76
+--- /dev/null
++++ b/test/modules/stream_out/chromecast_webvtt.cpp
+@@ -0,0 +1,33 @@
++/* Native Chromecast caption timing regression tests. LGPL 2.1 or later. */
++#undef NDEBUG
++#include <cassert>
++#include "../../../modules/stream_out/chromecast/chromecast_webvtt.hpp"
++
++int main()
++{
++    using namespace chromecast;
++    const std::vector<Cue> cues = {
++        { 1000000, 3000000, "First line" },
++        { 3000000, 8000000, "Across a seek" },
++        { 10000000, 12000000, "Later line" },
++    };
++    const auto original = Render(cues, 0);
++    assert(original.find("00:00:01.000 --> 00:00:03.000\nFirst line") != std::string::npos);
++    const auto seek = Render(cues, 5000000);
++    assert(seek.find("First line") == std::string::npos);
++    assert(seek.find("00:00:00.000 --> 00:00:03.000\nAcross a seek") != std::string::npos);
++    assert(seek.find("00:00:05.000 --> 00:00:07.000\nLater line") != std::string::npos);
++    assert(Render(cues, 3000000).find("First line") == std::string::npos);
++    assert(Render(cues, 13000000) == "WEBVTT\n\n");
++    assert(Render(cues, 0) == original); // Rewinds do not mutate the cached cues.
++    assert(Render(cues, -83000).find("00:00:01.083 --> 00:00:03.083") != std::string::npos);
++    assert(Timestamp(3600123000LL) == "01:00:00.123");
++    assert(Timestamp(360000000000LL) == "100:00:00.000");
++    assert(Timestamp(-1000) == "00:00:00.000");
++    const auto escaped = EscapeText("A & B <b>literal</b>\n\nsecond\n\n\nthird");
++    assert(escaped.find("&amp;") != std::string::npos);
++    assert(escaped.find("&lt;b&gt;literal&lt;/b&gt;") != std::string::npos);
++    assert(escaped.find("\n\n") == std::string::npos);
++    assert(Render({{ 1, 2, "too short" }, { 20, 1, "backwards" }}, 0) == "WEBVTT\n\n");
++    return 0;
++}
+diff --git a/test/samples/chromecast.srt b/test/samples/chromecast.srt
+new file mode 100644
+index 0000000000..569feeb4c2
+--- /dev/null
++++ b/test/samples/chromecast.srt
+@@ -0,0 +1,20 @@
++1
++00:00:01,000 --> 00:00:03,000
++First line: café & tea.
++
++2
++00:00:03,000 --> 00:00:08,000
++Across a seek.
++Second line.
++
++3
++00:00:10,000 --> 00:00:12,000
++Later line.
++
++4
++00:02:05,000 --> 00:02:08,000
++First caption after the long seek.
++
++5
++00:02:15,000 --> 00:02:18,000
++Second caption after the long seek.

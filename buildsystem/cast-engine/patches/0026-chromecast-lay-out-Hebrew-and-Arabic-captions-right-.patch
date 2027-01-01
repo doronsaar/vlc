@@ -1,0 +1,129 @@
+From 74071f05d82a3db81f9067c6b5107ee67d0cf114 Mon Sep 17 00:00:00 2001
+Message-ID: <74071f05d82a3db81f9067c6b5107ee67d0cf114.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+In-Reply-To: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+References: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+From: doronsaar <29688126+doronsaar@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:46:11 +0200
+Subject: [PATCH 26/26] chromecast: lay out Hebrew and Arabic captions
+ right-to-left
+
+Receivers treat every caption line as a left-to-right paragraph, which puts the
+final punctuation of a right-to-left line on the right and misplaces foreign
+words. Embed lines whose first strong character is right-to-left in RLE/PDF.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ doc/chromecast-subtitles.md                   |  3 +
+ .../chromecast/chromecast_webvtt.hpp          | 55 ++++++++++++++++++-
+ test/modules/stream_out/chromecast_webvtt.cpp | 12 ++++
+ 3 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/doc/chromecast-subtitles.md b/doc/chromecast-subtitles.md
+index b9123a94ec..4c67db5753 100644
+--- a/doc/chromecast-subtitles.md
++++ b/doc/chromecast-subtitles.md
+@@ -18,6 +18,9 @@ of complex subtitle layout are outside this first implementation. Text conversio
+ preserves text and timings, not all fonts, positioning or animation: ASS/SSA
+ styling and drawings are dropped.
+ 
++Lines whose first strong character is right-to-left (Hebrew, Arabic...) are wrapped
++in RLE/PDF, because receivers lay out every line as a left-to-right paragraph.
++
+ Seeks retain VLC's keyframe placement. Captions follow the video packets actually
+ sent, even when playback begins later than the requested position.
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_webvtt.hpp b/modules/stream_out/chromecast/chromecast_webvtt.hpp
+index 9f6c39f0f8..737feb8476 100644
+--- a/modules/stream_out/chromecast/chromecast_webvtt.hpp
++++ b/modules/stream_out/chromecast/chromecast_webvtt.hpp
+@@ -33,6 +33,59 @@ struct Cue
+     std::string text;
+ };
+ 
++// Base direction of a line, from its first strongly directional character like
++// the Unicode bidirectional algorithm (rules P2 and P3) and the VLC renderer.
++inline bool IsRtlLine(const std::string &line)
++{
++    for (size_t i = 0; i < line.size();)
++    {
++        const unsigned char lead = line[i];
++        const size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
++        if (lead >= 0x80 && (lead < 0xC2 || lead > 0xF4 || i + length > line.size()))
++            return false;
++        uint32_t c = length == 1 ? lead : lead & (0x7F >> length);
++        for (size_t j = 1; j < length; ++j)
++            c = c << 6 | (line[i + j] & 0x3F);
++        i += length;
++
++        // Arabic digits are not strong
++        if ((c >= 0x0660 && c <= 0x0669) || (c >= 0x06F0 && c <= 0x06F9))
++            continue;
++        // Hebrew, Arabic and other right-to-left scripts, or an explicit mark
++        if ((c >= 0x0590 && c <= 0x08FF) || c == 0x200F || c == 0x202B || c == 0x2067
++         || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFE)
++         || (c >= 0x10800 && c <= 0x10FFF) || (c >= 0x1E800 && c <= 0x1EFFF))
++            return true;
++        if (c < 0x80 ? (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
++                     : c == 0x200E || c == 0xAA || c == 0xB5 || c == 0xBA
++                       || (c >= 0xC0 && c != 0xD7 && c != 0xF7 // accented letters...
++                        && !(c >= 0x2000 && c <= 0x2BFF)   // not punctuation, symbols
++                        && !(c >= 0x3000 && c <= 0x3020)
++                        && !(c >= 0xFE00 && c <= 0xFE6F) && c != 0xFEFF
++                        && !(c >= 0x1F000 && c <= 0x1FAFF)))
++            return false;
++    }
++    return false;
++}
++
++// Receivers lay every line out as a left-to-right paragraph, which puts the final
++// punctuation of a right-to-left line, and any foreign words, on the wrong side.
++// Embed such lines with RLE ... PDF; a mark at the start would not be enough.
++inline std::string MarkRtlLines(const std::string &text)
++{
++    std::string result;
++    for (size_t start = 0; start <= text.size();)
++    {
++        const size_t end = std::min(text.find('\n', start), text.size());
++        const std::string line = text.substr(start, end - start);
++        result += IsRtlLine(line) ? "\xe2\x80\xab" + line + "\xe2\x80\xac" : line;
++        if (end < text.size())
++            result += '\n';
++        start = end + 1;
++    }
++    return result;
++}
++
+ inline std::string EscapeText(const std::string &text)
+ {
+     std::string result;
+@@ -76,7 +129,7 @@ inline std::string Render(const std::vector<Cue> &cues, int64_t origin)
+         if (end / 1000 <= start / 1000)
+             continue;
+         result += Timestamp(start) + " --> " + Timestamp(end) + '\n'
+-               + EscapeText(cue.text) + "\n\n";
++               + EscapeText(MarkRtlLines(cue.text)) + "\n\n";
+     }
+     return result;
+ }
+diff --git a/test/modules/stream_out/chromecast_webvtt.cpp b/test/modules/stream_out/chromecast_webvtt.cpp
+index c704073a76..12554f944f 100644
+--- a/test/modules/stream_out/chromecast_webvtt.cpp
++++ b/test/modules/stream_out/chromecast_webvtt.cpp
+@@ -29,5 +29,17 @@ int main()
+     assert(escaped.find("&lt;b&gt;literal&lt;/b&gt;") != std::string::npos);
+     assert(escaped.find("\n\n") == std::string::npos);
+     assert(Render({{ 1, 2, "too short" }, { 20, 1, "backwards" }}, 0) == "WEBVTT\n\n");
++
++    const std::string rle = "\xe2\x80\xab", pdf = "\xe2\x80\xac";
++    for (const char *line : { "שלום.", "- מה שלומך?", "...\"כן\"", "♪ שיר ♪", "1, 2, שלוש!",
++                              "הוא עובד ב-FBI.", "مرحبا؟" })
++        assert(MarkRtlLines(line) == rle + line + pdf);
++    for (const char *line : { "", "Hello.", "...", "123?", "FBI זה כאן.", "École, שלום", "Привет.",
++                              "\xd7", "\xff\xfe" })
++        assert(MarkRtlLines(line) == line);
++    assert(MarkRtlLines("שלום.\nHello.\n\nכן?\n")
++        == rle + "שלום." + pdf + "\nHello.\n\n" + rle + "כן?" + pdf + "\n");
++    assert(Render({{ 0, 1000000, "מי & מה?" }}, 0).find('\n' + rle + "מי &amp; מה?" + pdf + '\n')
++        != std::string::npos);
+     return 0;
+ }

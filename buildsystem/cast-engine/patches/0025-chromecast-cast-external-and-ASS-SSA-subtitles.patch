@@ -1,0 +1,465 @@
+From a91978fbc33aa228ef0cfdf05d9add4376ca9ec2 Mon Sep 17 00:00:00 2001
+Message-ID: <a91978fbc33aa228ef0cfdf05d9add4376ca9ec2.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+In-Reply-To: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+References: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+From: doronsaar <29688126+doronsaar@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:31:16 +0200
+Subject: [PATCH 25/26] chromecast: cast external and ASS/SSA subtitles
+
+- Publish external subtitle files with the first LOAD, and reload once at the
+  current position when one is added while casting.
+- Attach the renderer demux filter to the master source only. A second one on a
+  subtitle slave reset the receiver without seeking the video back, so playback
+  jumped forward to the read position.
+- Scan every copy of a subtitle file added more than once, so that track ids
+  keep matching those of the player.
+- Convert ASS/SSA events to plain text cues.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ doc/chromecast-subtitles.md                   |  13 +-
+ modules/stream_out/chromecast/chromecast.h    |   5 +
+ .../stream_out/chromecast/chromecast_common.h |   2 +
+ .../stream_out/chromecast/chromecast_ctrl.cpp |  51 +++++++-
+ .../chromecast/chromecast_demux.cpp           |  14 +++
+ .../chromecast/chromecast_subtitles.cpp       | 114 ++++++++++++++++--
+ .../chromecast/chromecast_subtitles.h         |   1 +
+ src/input/input.c                             |   4 +-
+ 8 files changed, 183 insertions(+), 21 deletions(-)
+
+diff --git a/doc/chromecast-subtitles.md b/doc/chromecast-subtitles.md
+index 718de047b9..b9123a94ec 100644
+--- a/doc/chromecast-subtitles.md
++++ b/doc/chromecast-subtitles.md
+@@ -10,12 +10,13 @@ Open the local movie in VLC, choose its text track in the Subtitle
+ menu, then select the Chromecast from Playback → Renderer. Subtitle selection
+ and disabling work during playback, including while paused.
+ 
+-Embedded MP4 text (`tx3g`/`mov_text`), SubRip/SRT and WebVTT are supported. Load
+-external subtitle files before starting casting. Adding a new external file
+-after LOAD requires restarting casting so the receiver can discover the new
+-track. ASS/SSA, bitmap subtitles, network sources and preservation of complex
+-subtitle layout are outside this first implementation. Native text conversion
+-preserves text and timings, not all fonts, positioning or animation.
++Embedded MP4 text (`tx3g`/`mov_text`), SubRip/SRT, WebVTT and ASS/SSA are
++supported, as are external subtitle files. A file added after LOAD makes VLC
++reload the media once at the current position, because the receiver only knows
++the tracks announced by LOAD. Bitmap subtitles, network sources and preservation
++of complex subtitle layout are outside this first implementation. Text conversion
++preserves text and timings, not all fonts, positioning or animation: ASS/SSA
++styling and drawings are dropped.
+ 
+ Seeks retain VLC's keyframe placement. Captions follow the video packets actually
+ sent, even when playback begins later than the requested position.
+diff --git a/modules/stream_out/chromecast/chromecast.h b/modules/stream_out/chromecast/chromecast.h
+index 225dce4c4f..336d51f1c0 100644
+--- a/modules/stream_out/chromecast/chromecast.h
++++ b/modules/stream_out/chromecast/chromecast.h
+@@ -245,6 +245,7 @@ private:
+     static void set_meta(void*, vlc_meta_t *p_meta);
+     static void set_input_item(void *, input_item_t *);
+     static bool select_subtitle(void *, int);
++    static bool take_subtitle_reload(void *);
+     bool updateSubtitleSelection();
+ 
+     void prepareHttpArtwork();
+@@ -290,6 +291,10 @@ private:
+     vlc_meta_t *m_meta;
+     std::unique_ptr<ChromecastSubtitles> m_subtitles;
+     std::vector<ChromecastSubtitleTrack> m_subtitle_tracks;
++    unsigned m_subtitle_loaded;   // active track sent with the last LOAD
++    size_t m_subtitle_known;      // tracks known at the last LOAD or reload request
++    bool m_subtitle_clock;        // captions can be mapped to the media clock
++    bool m_subtitle_reload;
+ 
+     vlc_interrupt_t *m_ctl_thread_interrupt;
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_common.h b/modules/stream_out/chromecast/chromecast_common.h
+index 264911be25..e972fa6c45 100644
+--- a/modules/stream_out/chromecast/chromecast_common.h
++++ b/modules/stream_out/chromecast/chromecast_common.h
+@@ -72,6 +72,8 @@ typedef struct
+ 
+     void (*pf_set_input_item)(void *, input_item_t *);
+     bool (*pf_select_subtitle)(void *, int source_id);
++    /* True once if the media must be reloaded to expose a new subtitle file */
++    bool (*pf_take_subtitle_reload)(void *);
+ 
+ } chromecast_common;
+ 
+diff --git a/modules/stream_out/chromecast/chromecast_ctrl.cpp b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+index 34ff76b7a9..a73aa8fa16 100644
+--- a/modules/stream_out/chromecast/chromecast_ctrl.cpp
++++ b/modules/stream_out/chromecast/chromecast_ctrl.cpp
+@@ -96,6 +96,10 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+  , m_device_addr(device_addr)
+  , m_last_request_id( 0 )
+  , m_mediaSessionId( 0 )
++ , m_subtitle_loaded( 0 )
++ , m_subtitle_known( 0 )
++ , m_subtitle_clock( false )
++ , m_subtitle_reload( false )
+  , m_on_input_event( NULL )
+  , m_on_input_event_data( NULL )
+  , m_on_paused_changed( NULL )
+@@ -152,6 +156,7 @@ intf_sys_t::intf_sys_t(vlc_object_t * const p_this, int port, std::string device
+     m_common.pf_set_meta         = set_meta;
+     m_common.pf_set_input_item   = set_input_item;
+     m_common.pf_select_subtitle  = select_subtitle;
++    m_common.pf_take_subtitle_reload = take_subtitle_reload;
+ 
+     assert( var_Type( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME) == 0 );
+     if (var_Create( m_module->obj.parent->obj.parent, CC_SHARED_VAR_NAME, VLC_VAR_ADDRESS ) == VLC_SUCCESS )
+@@ -384,9 +389,10 @@ void intf_sys_t::tryLoad()
+     assert( m_appTransportId.empty() == false );
+     // Reset the mediaSessionID to allow the new session to become the current one.
+     // we cannot start a new load when the last one is still processing
++    m_subtitle_loaded = m_subtitles->ActiveTrack();
+     m_last_request_id =
+         m_communication->msgPlayerLoad( m_appTransportId, m_mime, m_meta,
+-                                       m_subtitle_tracks, m_subtitles->ActiveTrack() );
++                                       m_subtitle_tracks, m_subtitle_loaded );
+     if( m_last_request_id != ChromecastCommunication::kInvalidId )
+         m_state = Loading;
+ }
+@@ -413,6 +419,10 @@ void intf_sys_t::setHasInput( const std::string mime_type, vlc_tick_t caption_or
+     else if (m_subtitles->ActiveTrack())
+         msg_Warn(m_module, "Cannot map subtitle timestamps through this stream output chain");
+ 
++    m_subtitle_known = m_subtitles->Count();
++    m_subtitle_clock = have_caption_clock;
++    m_subtitle_reload = false;
++
+     /* new input: clear message queue */
+     std::queue<QueueableMessages> empty;
+     std::swap(m_msgQueue, empty);
+@@ -448,8 +458,27 @@ void intf_sys_t::setSubtitle(const es_format_t *format)
+     try { changed = m_subtitles->Select(format); }
+     catch (const std::bad_alloc &) { msg_Err(m_module, "Not enough memory for native captions"); return; }
+     if (!changed) return;
+-    if (!updateSubtitleSelection())
+-        msg_Warn(m_module, "New subtitle file needs a playback restart before it can be cast");
++    if (updateSubtitleSelection())
++        return;
++    // The receiver only knows the tracks announced by LOAD. Ask the demux filter
++    // to reload in place, once per new track so that a failure cannot loop.
++    const size_t known = m_subtitles->Count();
++    vlc_mutex_locker locker(&m_lock);
++    if (!m_subtitle_clock || known <= m_subtitle_known || !m_subtitles->ActiveTrack())
++        return;
++    msg_Dbg(m_module, "Reloading to cast a new subtitle file");
++    m_subtitle_known = known;
++    m_subtitle_reload = true;
++    vlc_cond_signal( &m_pace_cond );
++}
++
++bool intf_sys_t::take_subtitle_reload(void *opaque)
++{
++    intf_sys_t *self = static_cast<intf_sys_t *>(opaque);
++    vlc_mutex_locker locker(&self->m_lock);
++    const bool reload = self->m_subtitle_reload;
++    self->m_subtitle_reload = false;
++    return reload;
+ }
+ 
+ bool intf_sys_t::select_subtitle(void *opaque, int source_id)
+@@ -948,6 +977,22 @@ void intf_sys_t::processMediaMessage( const castchannel::CastMessage& msg )
+             {
+                 m_mediaSessionId = sessionId;
+                 msg_Dbg( m_module, "New mediaSessionId: %" PRId64, m_mediaSessionId );
++                // The selection may have changed while the receiver was loading.
++                const unsigned active = m_subtitles->ActiveTrack();
++                if (active != m_subtitle_loaded)
++                {
++                    bool available = active == 0;
++                    for (const auto &track : m_subtitle_tracks)
++                        available = available || track.id == active;
++                    if (available)
++                        m_communication->msgPlayerSetTracks(m_appTransportId, m_mediaSessionId, active);
++                    else if (m_subtitle_clock && m_subtitles->Count() > m_subtitle_known)
++                    {
++                        m_subtitle_known = m_subtitles->Count();
++                        m_subtitle_reload = true;
++                        vlc_cond_signal( &m_pace_cond );
++                    }
++                }
+             }
+ 
+             if (m_request_stop)
+diff --git a/modules/stream_out/chromecast/chromecast_demux.cpp b/modules/stream_out/chromecast/chromecast_demux.cpp
+index 013bb20ef9..46e4fd1f85 100644
+--- a/modules/stream_out/chromecast/chromecast_demux.cpp
++++ b/modules/stream_out/chromecast/chromecast_demux.cpp
+@@ -235,6 +235,20 @@ struct demux_cc
+         if ( !m_enabled )
+             return demux_Demux( p_demux->p_next );
+ 
++        /* Before the first block there is nothing to reload: the pending LOAD
++         * will already expose the new file */
++        if( p_renderer->pf_take_subtitle_reload( p_renderer->p_opaque )
++         && m_can_seek && ( m_start_time >= 0 || m_start_pos >= 0 ) )
++        {
++            /* Same as DEMUX_SET_ES: a file added during playback is selected
++             * by the es_out and may not reach our Control() */
++            getTime();
++            getPosition();
++            seekBack( m_last_time, m_last_pos );
++            resetTimes();
++            resetDemuxEof();
++        }
++
+         /* The CC sout is not pacing, so we pace here */
+         int pace = p_renderer->pf_pace( p_renderer->p_opaque );
+         switch (pace)
+diff --git a/modules/stream_out/chromecast/chromecast_subtitles.cpp b/modules/stream_out/chromecast/chromecast_subtitles.cpp
+index 2e0bd7e74f..55c7e5ae08 100644
+--- a/modules/stream_out/chromecast/chromecast_subtitles.cpp
++++ b/modules/stream_out/chromecast/chromecast_subtitles.cpp
+@@ -20,6 +20,7 @@
+ #include "chromecast_subtitles.h"
+ #include "chromecast_webvtt.hpp"
+ #include <vlc_block.h>
++#include <vlc_charset.h>
+ #include <vlc_codec.h>
+ #include <vlc_demux.h>
+ #include <vlc_es_out.h>
+@@ -33,6 +34,7 @@
+ #include <algorithm>
+ #include <deque>
+ #include <set>
++#include <utility>
+ #include <vector>
+ 
+ namespace
+@@ -42,7 +44,8 @@ const size_t MAX_CUES = 100000;
+ 
+ bool Supported(vlc_fourcc_t codec)
+ {
+-    return codec == VLC_CODEC_SUBT || codec == VLC_CODEC_TX3G || codec == VLC_CODEC_WEBVTT;
++    return codec == VLC_CODEC_SUBT || codec == VLC_CODEC_TX3G || codec == VLC_CODEC_WEBVTT
++        || codec == VLC_CODEC_SSA;
+ }
+ 
+ struct Track
+@@ -53,6 +56,7 @@ struct Track
+     size_t bytes = 0;
+     bool failed = false;
+     bool external = false;
++    bool ssa = false;
+ 
+     Track(const es_format_t *fmt, int id)
+     {
+@@ -122,6 +126,69 @@ int QueueSubpicture(decoder_t *decoder, subpicture_t *picture)
+     return track->failed ? VLC_EGENERIC : VLC_SUCCESS;
+ }
+ 
++// Extract the dialogue of an SSA/ASS event, dropping its styling:
++// ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
++void AddSsaCue(Track *track, const block_t *block, vlc_object_t *owner)
++{
++    if (block->i_pts <= VLC_TICK_INVALID || block->i_length <= 0)
++        return;
++    std::string event(reinterpret_cast<const char *>(block->p_buffer), block->i_buffer);
++    event.erase(std::find(event.begin(), event.end(), '\0'), event.end());
++    if (!IsUTF8(event.c_str()))
++    {
++        char *charset = var_InheritString(owner, "subsdec-encoding");
++        char *utf8 = FromCharset(charset && *charset && strcmp(charset, "system") ? charset : "CP1252",
++                                 event.data(), event.size());
++        free(charset);
++        if (utf8)
++        {
++            try { event = utf8; } catch (...) { free(utf8); throw; }
++            free(utf8);
++        }
++        else
++            EnsureUTF8(&event[0]);
++    }
++    size_t pos = 0;
++    for (int field = 0; field < 8; ++field)
++    {
++        pos = event.find(',', pos);
++        if (pos == std::string::npos)
++            return;
++        ++pos;
++    }
++    std::string text;
++    bool drawing = false;
++    for (size_t i = pos; i < event.size(); ++i)
++    {
++        const char next = i + 1 < event.size() ? event[i + 1] : '\0';
++        const size_t close = event[i] == '{' ? event.find('}', i) : std::string::npos;
++        if (close != std::string::npos)
++        {
++            // {\p1} starts a vector drawing, {\p0} ends it.
++            for (size_t tag = i; (tag = event.find("\\p", tag)) < close; tag += 2)
++                if (event[tag + 2] >= '0' && event[tag + 2] <= '9')
++                    drawing = event[tag + 2] != '0';
++            i = close;
++        }
++        else if (drawing)
++            continue;
++        else if (event[i] == '\\' && (next == 'N' || next == 'n'))
++            text += '\n', ++i;
++        else if (event[i] == '\\' && next == 'h')
++            text += ' ', ++i;
++        else
++            text += event[i];
++    }
++    if (text.find_first_not_of(" \t\r\n") == std::string::npos)
++        return;
++    track->bytes += text.size();
++    if (track->bytes > MAX_CAPTION_BYTES || track->cues.size() >= MAX_CUES)
++        track->failed = true;
++    else
++        track->cues.push_back({ block->i_pts - VLC_TICK_0,
++                                block->i_pts - VLC_TICK_0 + block->i_length, std::move(text) });
++}
++
+ // An independent, unpaced demux pass collects only text subtitle streams.
+ // Reusing VLC's demuxers preserves its track IDs, edit lists and subtitle decoders.
+ struct Collector
+@@ -152,7 +219,9 @@ struct Collector
+             if (fmt->i_cat == VIDEO_ES && fmt->video.i_frame_rate && fmt->video.i_frame_rate_base)
+                 var_SetFloat(self->owner, "sub-original-fps",
+                              double(fmt->video.i_frame_rate) / fmt->video.i_frame_rate_base);
+-            if (fmt->i_cat == SPU_ES && Supported(fmt->i_codec))
++            if (fmt->i_cat == SPU_ES && fmt->i_codec == VLC_CODEC_SSA)
++                track->ssa = true; // The only SSA decoder renders bitmaps: see AddSsaCue().
++            else if (fmt->i_cat == SPU_ES && Supported(fmt->i_codec))
+             {
+                 track->decoder = static_cast<decoder_t *>(vlc_object_create(self->owner, sizeof(decoder_t)));
+                 if (!track->decoder)
+@@ -177,9 +246,21 @@ struct Collector
+         }
+     }
+ 
+-    static int Send(es_out_t *, es_out_id_t *id, block_t *block)
++    static vlc_object_t *self_owner(es_out_t *out)
++    {
++        return reinterpret_cast<Collector *>(out->p_sys)->owner;
++    }
++
++    static int Send(es_out_t *out, es_out_id_t *id, block_t *block)
+     {
+         Track *track = reinterpret_cast<Track *>(id);
++        if (track->ssa && !track->failed)
++        {
++            try { AddSsaCue(track, block, self_owner(out)); }
++            catch (const std::bad_alloc &) { track->failed = true; }
++            block_Release(block);
++            return VLC_SUCCESS;
++        }
+         if (track->decoder && track->decoder->p_module && !track->failed)
+             return track->decoder->pf_decode(track->decoder, block);
+         block_Release(block);
+@@ -195,7 +276,7 @@ struct Collector
+             case ES_OUT_GET_ES_STATE:
+             {
+                 Track *track = reinterpret_cast<Track *>(va_arg(args, es_out_id_t *));
+-                *va_arg(args, bool *) = track && track->decoder && track->decoder->p_module;
++                *va_arg(args, bool *) = track && (track->ssa || (track->decoder && track->decoder->p_module));
+                 return VLC_SUCCESS;
+             }
+             case ES_OUT_GET_EMPTY:
+@@ -270,7 +351,7 @@ struct ChromecastSubtitles::Impl
+     std::string root;
+     vlc_mutex_t lock;
+     input_item_t *item = NULL;
+-    std::set<std::string> scanned;
++    std::set<std::pair<std::string, size_t>> scanned;
+     std::vector<std::unique_ptr<Track>> tracks;
+     std::deque<std::unique_ptr<CaptionAsset>> assets;
+     Track *selected = NULL;
+@@ -290,16 +371,17 @@ struct ChromecastSubtitles::Impl
+         vlc_mutex_destroy(&lock);
+     }
+ 
+-    void Load(const std::string &uri, bool external)
++    void Load(const std::string &uri, bool external, size_t copy = 0)
+     {
+-        if (uri.compare(0, 7, "file://") != 0 || !scanned.insert(uri).second)
++        if (uri.compare(0, 7, "file://") != 0 || !scanned.insert(std::make_pair(uri, copy)).second)
+             return;
+         Collector collector(owner, next_id);
+         stream_t *stream = vlc_stream_NewURL(owner, uri.c_str());
+         if (!stream)
+             return;
+         const char *extension = strrchr(uri.c_str(), '.');
+-        const bool plain_text = extension && (!strcasecmp(extension, ".srt") || !strcasecmp(extension, ".sub"));
++        const bool plain_text = extension && (!strcasecmp(extension, ".srt") || !strcasecmp(extension, ".sub")
++                                         || !strcasecmp(extension, ".ass") || !strcasecmp(extension, ".ssa"));
+         demux_t *demux = demux_New(owner, plain_text ? "subtitle" : "any",
+                                   uri.c_str() + 7, stream, &collector.out);
+         if (!demux)
+@@ -309,7 +391,7 @@ struct ChromecastSubtitles::Impl
+         }
+         // Subtitle-only demuxers otherwise wait for the parent's playback clock.
+         demux_Control(demux, DEMUX_SET_NEXT_DEMUX_TIME, INT64_MAX);
+-        const vlc_tick_t deadline = mdate() + 10 * CLOCK_FREQ;
++        const vlc_tick_t deadline = mdate() + 30 * CLOCK_FREQ;
+         int status = VLC_DEMUXER_SUCCESS;
+         while (status == VLC_DEMUXER_SUCCESS && !collector.failed && !vlc_killed() && mdate() < deadline)
+             status = demux_Demux(demux);
+@@ -342,8 +424,10 @@ struct ChromecastSubtitles::Impl
+                 if (item->pp_slaves[i]->i_type == SLAVE_TYPE_SPU)
+                     slaves.push_back(item->pp_slaves[i]->psz_uri);
+         }
+-        for (const auto &slave : slaves)
+-            Load(slave, true);
++        // The player numbers every copy of a file added more than once, so each
++        // copy must be scanned for the track ids to match.
++        for (size_t i = 0; i < slaves.size(); ++i)
++            Load(slaves[i], true, std::count(slaves.begin(), slaves.begin() + i, slaves[i]));
+     }
+ };
+ 
+@@ -384,6 +468,12 @@ bool ChromecastSubtitles::Select(const es_format_t *format)
+     return changed;
+ }
+ 
++size_t ChromecastSubtitles::Count()
++{
++    vlc_mutex_locker locker(&impl->lock);
++    return impl->tracks.size();
++}
++
+ unsigned ChromecastSubtitles::ActiveTrack()
+ {
+     vlc_mutex_locker locker(&impl->lock);
+@@ -414,6 +504,8 @@ bool ChromecastSubtitles::SelectId(int source_id)
+ std::vector<ChromecastSubtitleTrack> ChromecastSubtitles::Publish(const std::string &server, vlc_tick_t origin)
+ {
+     vlc_mutex_locker locker(&impl->lock);
++    // External files are attached to the input after SetInput(): pick them up now.
++    impl->Refresh();
+     std::vector<ChromecastSubtitleTrack> result;
+     for (size_t i = 0; i < impl->tracks.size(); ++i)
+     {
+diff --git a/modules/stream_out/chromecast/chromecast_subtitles.h b/modules/stream_out/chromecast/chromecast_subtitles.h
+index 83bee2a3a4..54c9ab253a 100644
+--- a/modules/stream_out/chromecast/chromecast_subtitles.h
++++ b/modules/stream_out/chromecast/chromecast_subtitles.h
+@@ -32,6 +32,7 @@ public:
+     bool Select(const es_format_t *);
+     bool SelectId(int source_id);
+     unsigned ActiveTrack();
++    size_t Count();
+     std::vector<ChromecastSubtitleTrack> Publish(const std::string &server, vlc_tick_t origin);
+ 
+ private:
+diff --git a/src/input/input.c b/src/input/input.c
+index 1de75e8700..a24c63c8f9 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -2766,7 +2766,9 @@ static input_source_t *InputSourceNew( input_thread_t *p_input,
+     }
+ 
+     char *psz_demux_chain = NULL;
+-    if( priv->p_renderer )
++    /* The renderer filter controls the playback of the whole input: a second one
++     * on a slave would reset the renderer without seeking the master back */
++    if( priv->p_renderer && priv->master == NULL )
+     {
+         const char* psz_renderer_demux = vlc_renderer_item_demux_filter(
+                     priv->p_renderer );

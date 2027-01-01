@@ -1,0 +1,97 @@
+From 959fd0738df28830d5d0c4b1bd5c66459809c10f Mon Sep 17 00:00:00 2001
+Message-ID: <959fd0738df28830d5d0c4b1bd5c66459809c10f.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+In-Reply-To: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+References: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.29688126+doronsaar@users.noreply.github.com>
+From: Conor Mahany <mahany25@gmail.com>
+Date: Thu, 1 Oct 2026 18:45:54 -0400
+Subject: [PATCH 22/26] sout: provide source timestamps alongside packet
+ delivery
+
+Preserve the input timestamp, including the configured ES delay, before
+DecoderFixTs maps it to the playback clock. Supply the original and
+clocked timestamps through an optional stream-output control under the
+same lock as delivery of the corresponding buffer.
+
+Chromecast needs this mapping to keep the receiver media clock stable
+across sender pauses and align native captions with the muxed video.
+---
+ include/vlc_sout.h                | 4 ++++
+ src/input/decoder.c               | 6 +++++-
+ src/stream_output/stream_output.c | 7 ++++++-
+ src/stream_output/stream_output.h | 2 +-
+ 4 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/include/vlc_sout.h b/include/vlc_sout.h
+index 938315e8ce..fda753dc17 100644
+--- a/include/vlc_sout.h
++++ b/include/vlc_sout.h
+@@ -192,6 +192,10 @@ static inline int sout_MuxControl( sout_mux_t *p_mux, int i_query, ... )
+ 
+ enum sout_stream_query_e {
+     SOUT_STREAM_EMPTY,    /* arg1=bool *,       res=can fail (assume true) */
++    /* Optional source/clocked timestamp pair for the block about to be sent
++     * (PTS when available, DTS otherwise; includes configured ES delay).
++     * arg1=sout_stream_id_sys_t *, arg2=vlc_tick_t, arg3=vlc_tick_t. */
++    SOUT_STREAM_SOURCE_TIMESTAMPS,
+ };
+ 
+ struct sout_stream_t
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 69488a681c..7a447b4c93 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -846,13 +846,17 @@ static int DecoderPlaySout( decoder_t *p_dec, block_t *p_sout_block )
+     }
+ 
+     DecoderWaitUnblock( p_dec );
++    vlc_tick_t source_pts = p_sout_block->i_pts > VLC_TICK_INVALID
++                           ? p_sout_block->i_pts : p_sout_block->i_dts;
++    if (source_pts > VLC_TICK_INVALID)
++        source_pts += p_owner->i_ts_delay;
+     DecoderFixTs( p_dec, &p_sout_block->i_dts, &p_sout_block->i_pts,
+                   &p_sout_block->i_length, NULL, INT64_MAX );
+ 
+     vlc_mutex_unlock( &p_owner->lock );
+ 
+     /* FIXME --VLC_TICK_INVALID inspect stream_output*/
+-    return sout_InputSendBuffer( p_owner->p_sout_input, p_sout_block );
++    return sout_InputSendBuffer( p_owner->p_sout_input, p_sout_block, source_pts );
+ }
+ 
+ /* This function process a block for sout
+diff --git a/src/stream_output/stream_output.c b/src/stream_output/stream_output.c
+index f02e9b6fb3..0b170f1ef6 100644
+--- a/src/stream_output/stream_output.c
++++ b/src/stream_output/stream_output.c
+@@ -227,12 +227,17 @@ void sout_InputFlush( sout_packetizer_input_t *p_input )
+  *
+  *****************************************************************************/
+ int sout_InputSendBuffer( sout_packetizer_input_t *p_input,
+-                          block_t *p_buffer )
++                          block_t *p_buffer, vlc_tick_t source_pts )
+ {
+     sout_instance_t     *p_sout = p_input->p_sout;
+     int                 i_ret;
+ 
+     vlc_mutex_lock( &p_sout->lock );
++    const vlc_tick_t clocked = p_buffer->i_pts > VLC_TICK_INVALID
++                               ? p_buffer->i_pts : p_buffer->i_dts;
++    if (source_pts > VLC_TICK_INVALID && clocked > VLC_TICK_INVALID)
++        sout_StreamControl(p_sout->p_stream, SOUT_STREAM_SOURCE_TIMESTAMPS,
++                           p_input->id, source_pts, clocked);
+     i_ret = p_sout->p_stream->pf_send( p_sout->p_stream,
+                                        p_input->id, p_buffer );
+     vlc_mutex_unlock( &p_sout->lock );
+diff --git a/src/stream_output/stream_output.h b/src/stream_output/stream_output.h
+index c7ff95269d..796c861b84 100644
+--- a/src/stream_output/stream_output.h
++++ b/src/stream_output/stream_output.h
+@@ -46,7 +46,7 @@ void sout_DeleteInstance( sout_instance_t * );
+ 
+ sout_packetizer_input_t *sout_InputNew( sout_instance_t *, const es_format_t * );
+ int sout_InputDelete( sout_packetizer_input_t * );
+-int sout_InputSendBuffer( sout_packetizer_input_t *, block_t* );
++int sout_InputSendBuffer( sout_packetizer_input_t *, block_t *, vlc_tick_t source_pts );
+ bool sout_InputIsEmpty(sout_packetizer_input_t *);
+ void sout_InputFlush( sout_packetizer_input_t * );
+ 
