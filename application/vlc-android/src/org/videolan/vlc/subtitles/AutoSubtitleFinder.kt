@@ -83,15 +83,25 @@ class AutoSubtitleFinder(private val activity: FragmentActivity) {
         else listOfNotNull(otherLanguageReference(video, folder, hash, language), builtIn)
         if (references.isEmpty()) return@withContext null
 
-        val candidates = results.mapNotNull { download(video, folder, it) }.map { it.name to read(it, language) }
         val matcher = SubtitleMatcher(dictionary()) { ensureActive() }
-        references.forEach { reference ->
-            candidates.mapNotNull { (name, candidate) ->
-                matcher.match(reference, candidate).also { Log.i(TAG, "$name: $it") }?.let { candidate to it }
-            }.maxByOrNull { it.second.score }?.let { (candidate, match) ->
-                return@withContext save(video, folder, language, match.correction.apply(candidate.cues))
+        suspend fun saveBest(versions: List<Data>): File? {
+            val candidates = versions.mapNotNull { download(video, folder, it) }.map { it.name to read(it, language) }
+            references.forEach { reference ->
+                candidates.mapNotNull { (name, candidate) ->
+                    matcher.match(reference, candidate).also { Log.i(TAG, "$name: $it") }?.let { candidate to it }
+                }.maxByOrNull { it.second.score }?.let { (candidate, match) ->
+                    return save(video, folder, language, match.correction.apply(candidate.cues))
+                }
             }
+            return null
         }
+
+        // The server also returns other shows and movies. The title is not enough to reject them, as it may be written in another
+        // way: they are tried last, one by one to spare the download allowance
+        val bestTitle = results.maxOf { it.titleScore(video) }
+        val (sameTitle, otherTitles) = results.partition { it.isExactMatch() || it.titleScore(video) >= bestTitle - TITLE_MARGIN }
+        saveBest(sameTitle)?.let { return@withContext it }
+        otherTitles.take(MAX_OTHER_TITLES).forEach { result -> saveBest(listOf(result))?.let { return@withContext it } }
         null
     }
 
@@ -133,9 +143,7 @@ class AutoSubtitleFinder(private val activity: FragmentActivity) {
         val byHash = if (hash != null) repository.queryWithHash(hash, languages, false).data else emptyList()
         val byName = repository.queryWithName(video.nameWithoutExtension, null, null, languages, false).data
         val usable = (byHash + byName).filter { it.isUsable(video) }.distinctBy { it.attributes.files.first().fileId }
-        // The server also returns other shows and movies with a similar title: don't waste the download allowance
-        val bestTitle = usable.maxOfOrNull { it.titleScore(video) } ?: 0.0
-        return usable.filter { it.isExactMatch() || it.titleScore(video) >= bestTitle - TITLE_MARGIN }
+        return usable
             .sortedByDescending { it.rank(video) }
     }
 
@@ -246,6 +254,7 @@ class AutoSubtitleFinder(private val activity: FragmentActivity) {
         /** The title ends where the episode, the year or the resolution starts */
         private val titleEnd = Regex("""(?i)(?<=.)[ ._(\[-]+(S\d{1,2}[ ._-]?E\d{1,3}|\d{1,2}x\d{2}|(19|20)\d{2}|\d{3,4}[pi])(?![\p{L}\p{N}]).*""")
         private const val TITLE_MARGIN = 0.1
+        private const val MAX_OTHER_TITLES = 20
 
         private fun words(text: String) = text.lowercase(Locale.ROOT).split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.toSet()
 
