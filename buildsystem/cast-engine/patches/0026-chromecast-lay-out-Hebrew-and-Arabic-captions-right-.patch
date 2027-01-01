@@ -2,7 +2,7 @@ From 74071f05d82a3db81f9067c6b5107ee67d0cf114 Mon Sep 17 00:00:00 2001
 Message-Id: <74071f05d82a3db81f9067c6b5107ee67d0cf114.1798833295.git.cast-engine@localhost>
 In-Reply-To: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.cast-engine@localhost>
 References: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.cast-engine@localhost>
-From: doronsaar <cast-engine@localhost>
+From: doronsaar <29688126+doronsaar@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 19:46:11 +0200
 Subject: [PATCH 26/26] chromecast: lay out Hebrew and Arabic captions
  right-to-left

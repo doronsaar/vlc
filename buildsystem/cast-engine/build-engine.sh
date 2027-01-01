@@ -19,7 +19,8 @@ cd libvlcjni
 if [ ! -d vlc ]; then
     # get-vlc.sh applies all the patches of this folder on the VLC 3.0 sources
     cp "$HERE"/patches/*.patch libvlc/patches/
-    buildsystem/get-vlc.sh
+    # -b: its check of the applied patches doesn't find the ids written by recent git versions
+    buildsystem/get-vlc.sh -b
 else
     echo "libvlcjni/vlc already exists: using it as it is"
 fi

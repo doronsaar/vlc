@@ -2,7 +2,7 @@ From a91978fbc33aa228ef0cfdf05d9add4376ca9ec2 Mon Sep 17 00:00:00 2001
 Message-Id: <a91978fbc33aa228ef0cfdf05d9add4376ca9ec2.1798833295.git.cast-engine@localhost>
 In-Reply-To: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.cast-engine@localhost>
 References: <89d587ddf3fadae11470a3963f057eb5a49e27a7.1798833295.git.cast-engine@localhost>
-From: doronsaar <cast-engine@localhost>
+From: doronsaar <29688126+doronsaar@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 19:31:16 +0200
 Subject: [PATCH 25/26] chromecast: cast external and ASS/SSA subtitles
 
