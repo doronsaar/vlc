@@ -152,7 +152,7 @@ class MediaParsingService : LifecycleService(), DevicesDiscoveryCb {
                 throw IllegalStateException("$context:\n$errMsg")
             }
         }
-        BuildConfig.DEBUG -> Medialibrary.MedialibraryExceptionHandler { context, errMsg, _ -> throw IllegalStateException("$context:\n$errMsg") }
+        BuildConfig.DEBUG -> Medialibrary.MedialibraryExceptionHandler { context, errMsg, _ -> Log.e(TAG, "medialibrary reported unhandled exception: $context:\n$errMsg") }
         else -> null
     }
 

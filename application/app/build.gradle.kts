@@ -16,6 +16,7 @@ android {
     packaging {
         jniLibs {
             pickFirsts += listOf(
+                "lib/arm64-v8a/libvlc.so", // locally built engine (cast subtitles)
                 "lib/armeabi-v7a/libc++_shared.so",
                 "lib/armeabi/libc++_shared.so",
                 "lib/arm64-v8a/libc++_shared.so",
@@ -78,7 +79,9 @@ android {
         }
         getByName("vlcBundle")
         getByName("vlcBundleAmazon")
-        getByName("debug")
+        getByName("debug") {
+            ndk { abiFilters += "arm64-v8a" }
+        }
         getByName("dev")
     }
 
