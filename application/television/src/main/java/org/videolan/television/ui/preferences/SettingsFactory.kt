@@ -387,6 +387,12 @@ object SettingsFactory {
                 entryValues = emptyList(),
                 defaultValue = ""
             ),
+            SettingItem.Toggle(
+                key = KEY_SUBTITLES_AUTO_SEARCH,
+                title = R.string.subtitles_auto_search_title,
+                summary = R.string.subtitles_auto_search_summary,
+                defaultValue = true
+            ),
             SettingItem.Header(R.string.subtitles_font_style),
             SettingItem.Options(
                 key = KEY_SUBTITLES_SIZE,

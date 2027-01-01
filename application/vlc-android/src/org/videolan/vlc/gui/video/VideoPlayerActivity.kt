@@ -99,11 +99,13 @@ import androidx.vectordrawable.graphics.drawable.AnimatedVectorDrawableCompat
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import androidx.window.layout.WindowLayoutInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
@@ -152,6 +154,8 @@ import org.videolan.tools.ENABLE_VOLUME_GESTURE
 import org.videolan.tools.KEY_AUDIO_BOOST
 import org.videolan.tools.KEY_AUDIO_PREFERRED_LANGUAGE
 import org.videolan.tools.KEY_ENABLE_CLONE_MODE
+import org.videolan.tools.KEY_INCOGNITO
+import org.videolan.tools.KEY_SUBTITLES_AUTO_SEARCH
 import org.videolan.tools.KEY_SUBTITLE_PREFERRED_LANGUAGE
 import org.videolan.tools.KEY_VIDEO_APP_SWITCH
 import org.videolan.tools.KEY_VIDEO_CONFIRM_RESUME
@@ -216,6 +220,8 @@ import org.videolan.vlc.media.WaitConfirmation
 import org.videolan.vlc.media.persistence.ResumeStatus
 import org.videolan.vlc.repository.ExternalSubRepository
 import org.videolan.vlc.repository.SlaveRepository
+import org.videolan.vlc.subtitles.AutoSubtitleFinder
+import org.videolan.vlc.subtitles.SubtitleLanguage
 import org.videolan.vlc.util.ContextOption
 import org.videolan.vlc.util.ContextOption.CTX_ADD_TO_PLAYLIST
 import org.videolan.vlc.util.ContextOption.CTX_FAV_ADD
@@ -243,6 +249,7 @@ import org.videolan.vlc.viewmodels.PlaylistModel
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 
@@ -364,6 +371,10 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
     val playlistObserver = Observer<List<MediaWrapper>> { mediaWrappers -> if (mediaWrappers != null) overlayDelegate.playlistAdapter.update(mediaWrappers) }
 
     private var addNextTrack = false
+
+    /** The video whose subtitles have already been searched */
+    private var autoSubtitlesUri: Uri? = null
+    private var autoSubtitlesJob: Job? = null
 
     internal val isPlaybackSettingActive: Boolean
         get() = delayDelegate.playbackSetting != IPlaybackSettingsController.DelayState.OFF
@@ -1000,6 +1011,8 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
         removeDownloadedSubtitlesObserver()
         previousMediaPath = null
         addedExternalSubs.clear()
+        autoSubtitlesJob?.cancel()
+        autoSubtitlesUri = null
         medialibrary.resumeBackgroundOperations()
         videoRemoteJob?.cancel()
     }
@@ -1737,6 +1750,7 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
             overlayDelegate.setTitle(mw.title)
         // Get possible subtitles
         observeDownloadedSubtitles()
+        findSubtitles()
         optionsDelegate?.setup()
         settings.edit { remove(VIDEO_PAUSED) }
         if (isInPictureInPictureMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2341,6 +2355,96 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
         }
     }
 
+    /**
+     * Show the subtitles in the preferred language, without any action of the user: the file that is next to the video, the
+     * built-in track or, when there is none of them, the best one found online.
+     */
+    private fun findSubtitles() {
+        val media = service?.currentMediaWrapper ?: return
+        val uri = media.uri
+        // This is also called when resuming the playback
+        if (uri == autoSubtitlesUri) return
+        autoSubtitlesUri = uri
+        autoSubtitlesJob?.cancel()
+        if (isBenchmark || uri.scheme != "file" || !settings.getBoolean(KEY_SUBTITLES_AUTO_SEARCH, true)) return
+        // The language of the device is used when there is no preference
+        val language = settings.getString(KEY_SUBTITLE_PREFERRED_LANGUAGE, "").orEmpty().ifEmpty {
+            Locale.getDefault().run { if (country.isNullOrEmpty()) language else "$language-$country" }
+        }
+        val video = uri.path?.let { File(it) } ?: return
+
+        autoSubtitlesJob = lifecycleScope.launch {
+            // Let the tracks be loaded
+            delay(AUTO_SUBTITLES_DELAY)
+            val savedTrack = withContext(Dispatchers.IO) { medialibrary.findMedia(media).getMetaString(MediaWrapper.META_SUBTITLE_TRACK) }
+            // The user has already chosen a track for this video, or disabled the subtitles
+            if (!savedTrack.isNullOrEmpty() && savedTrack != "0") return@launch
+            try {
+                val finder = AutoSubtitleFinder(this@VideoPlayerActivity)
+                finder.findSaved(video, language)?.let {
+                    selectSubtitleFile(uri, it)
+                    return@launch
+                }
+                // Keep the subtitles that the user has downloaded for this video
+                if (addedExternalSubs.any { it.mediaPath == uri.path }) return@launch
+                builtInSubtitles(language).takeIf { it.isNotEmpty() }?.let { tracks ->
+                    val player = service?.playlistManager?.player ?: return@launch
+                    if (player.getSpuTrack() !in tracks) player.setSpuTrack(tracks.first())
+                    return@launch
+                }
+                if (settings.getBoolean(KEY_INCOGNITO, false)) return@launch
+                val subtitle = finder.find(video, language)
+                if (subtitle != null) selectSubtitleFile(uri, subtitle)
+                Toast.makeText(this@VideoPlayerActivity, if (subtitle != null) R.string.subtitles_auto_search_found else R.string.subtitles_auto_search_not_found, Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // No connection or server error: this is not worth disturbing the user, who has not asked for anything
+                Log.w(TAG, "Automatic subtitle search failed", e)
+            }
+        }
+    }
+
+    private fun currentTextTracks(): List<IMedia.Track> = service?.mediaplayer?.media?.let { media ->
+        try {
+            media.getAllTracks().filter { it.type == IMedia.Track.Type.Text }
+        } finally {
+            media.release()
+        }
+    } ?: emptyList()
+
+    /** The ids of the built-in tracks in this language */
+    private fun builtInSubtitles(language: String): List<String> {
+        val wanted = SubtitleLanguage.normalize(language)
+        return currentTextTracks().filter { track ->
+            val trackLanguage = track.language ?: return@filter false
+            SubtitleLanguage.normalize(LocaleUtil.getLocaleFromVLC(trackLanguage) ?: trackLanguage) == wanted
+        }.map { it.id.toString() }
+    }
+
+    /** The tracks are not selected through the service, as it would save them as a choice of the user */
+    private fun selectSubtitleFile(mediaUri: Uri, file: File) {
+        val service = service ?: return
+        if (service.currentMediaWrapper?.uri != mediaUri) return
+        val player = service.playlistManager.player
+        val loadedFiles = service.mediaplayer.media?.let { media ->
+            try {
+                media.slaves?.filter { it.type == IMedia.Slave.Type.Subtitle }?.map { it.uri.toUri().path }
+            } finally {
+                media.release()
+            }
+        }.orEmpty()
+        val index = loadedFiles.indexOf(file.path)
+        if (index == -1) {
+            player.addSubtitleTrack(Uri.fromFile(file), true)
+            return
+        }
+        // libvlc has already loaded this file: the external tracks are in the same order as the files
+        val builtIn = currentTextTracks().map { it.id.toString() }
+        val external = player.getSpuTracks().orEmpty().map { it.getId() }.filter { it != "-1" && it !in builtIn }
+        if (external.size == loadedFiles.size) player.setSpuTrack(external[index])
+    }
+
     @TargetApi(Build.VERSION_CODES.JELLY_BEAN_MR2)
     fun getScreenOrientation(mode: PlayerOrientationMode): Int {
         return if (!mode.locked) {
@@ -2606,6 +2710,7 @@ open class VideoPlayerActivity : AppCompatActivity(), PlaybackService.Callback, 
         val videoRemoteFlow = MutableStateFlow<String?>(null)
 
         private const val LOADING_ANIMATION_DELAY = 1000
+        private const val AUTO_SUBTITLES_DELAY = 1500L
 
         @Volatile
         internal var sDisplayRemainingTime: Boolean = false

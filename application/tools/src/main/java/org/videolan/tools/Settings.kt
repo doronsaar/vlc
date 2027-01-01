@@ -401,6 +401,7 @@ const val KEY_SUBTITLES_SHADOW = "subtitles_shadow"
 const val KEY_SUBTITLES_SHADOW_COLOR = "subtitles_shadow_color"
 const val KEY_SUBTITLES_SHADOW_COLOR_OPACITY = "subtitles_shadow_color_opacity"
 const val KEY_SUBTITLES_AUTOLOAD = "subtitles_autoload"
+const val KEY_SUBTITLES_AUTO_SEARCH = "subtitles_auto_search"
 const val KEY_OPENGL = "opengl"
 
 //Control settings

@@ -13,6 +13,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,11 +28,12 @@ import org.videolan.vlc.gui.dialogs.SubtitleItem
 import org.videolan.vlc.gui.helpers.hf.getExtWritePermission
 import org.videolan.vlc.repository.ExternalSubRepository
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 
 object VLCDownloadManager: BroadcastReceiver(), DefaultLifecycleObserver {
     private val downloadManager = AppContextProvider.appContext.getSystemService<DownloadManager>()!!
-    private var dlDeferred : CompletableDeferred<SubDlResult>? = null
+    private val dlDeferreds = ConcurrentHashMap<Long, CompletableDeferred<SubDlResult>>()
     private lateinit var defaultSubsDirectory : String
     private val TAG = this::class.java.name
 
@@ -41,8 +43,8 @@ object VLCDownloadManager: BroadcastReceiver(), DefaultLifecycleObserver {
             ExternalSubRepository.getInstance(context).getDownloadingSubtitle(id)?.let { subtitleItem ->
                 val (state, localUri) = getDownloadState(id)
                 when(state) {
-                    DownloadManager.STATUS_SUCCESSFUL -> dlDeferred?.complete(SubDlSuccess(id, subtitleItem, localUri))
-                    DownloadManager.STATUS_FAILED -> dlDeferred?.complete(SubDlFailure(id))
+                    DownloadManager.STATUS_SUCCESSFUL -> dlDeferreds[id]?.complete(SubDlSuccess(id, subtitleItem, localUri))
+                    DownloadManager.STATUS_FAILED -> dlDeferreds[id]?.complete(SubDlFailure(id))
                     else -> return
                 }
             }
@@ -67,7 +69,12 @@ object VLCDownloadManager: BroadcastReceiver(), DefaultLifecycleObserver {
         AppContextProvider.appContext.applicationContext.unregisterReceiver(this)
     }
 
-    suspend fun download(context: FragmentActivity, subtitleItem: SubtitleItem, useOpenSubtitlesHeader: Boolean = false) {
+    /**
+     * @param destination the folder to save the file to. When it is set, the subtitle is not added to the ones of the media,
+     * and the caller has to manage the file and the failures. By default, the subtitle is saved next to the media
+     * @return the path of the file if it has been saved to [destination]
+     */
+    suspend fun download(context: FragmentActivity, subtitleItem: SubtitleItem, useOpenSubtitlesHeader: Boolean = false, destination: String? = null): String? {
         val request = DownloadManager.Request(subtitleItem.zipDownloadLink.toUri())
         request.setDescription(subtitleItem.movieReleaseName)
         request.setTitle(context.resources.getString(R.string.download_subtitle_title))
@@ -75,12 +82,32 @@ object VLCDownloadManager: BroadcastReceiver(), DefaultLifecycleObserver {
        if (useOpenSubtitlesHeader) request.addRequestHeader("Api-Key", org.videolan.resources.BuildConfig.VLC_OPEN_SUBTITLES_API_KEY)
         request.setDestinationInExternalFilesDir(context, getDownloadPath(subtitleItem), "")
         val id = downloadManager.enqueue(request)
-        val deferred = CompletableDeferred<SubDlResult>().also { dlDeferred = it }
+        val deferred = CompletableDeferred<SubDlResult>().also { dlDeferreds[id] = it }
         ExternalSubRepository.getInstance(context.applicationContext).addDownloadingItem(id, subtitleItem)
-        when (val result = deferred.await()) {
+        val result = try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            if (destination != null) {
+                downloadManager.remove(id)
+                ExternalSubRepository.getInstance(context.applicationContext).removeDownloadingItem(id)
+            }
+            throw e
+        } finally {
+            dlDeferreds.remove(id)
+        }
+        if (destination != null) {
+            ExternalSubRepository.getInstance(context.applicationContext).removeDownloadingItem(id)
+            return (result as? SubDlSuccess)?.let { success ->
+                withContext(Dispatchers.IO) {
+                    FileUtils.copyFile(success.localUri, "$destination/${subtitleItem.fileName}").also { FileUtils.deleteFile(success.localUri) }
+                }
+            }
+        }
+        when (result) {
             is SubDlFailure -> downloadFailed(result.id, context)
             is SubDlSuccess -> downloadSuccessful(result.id, result.subtitleItem, result.localUri, context)
         }
+        return null
     }
 
     private suspend fun downloadSuccessful(id:Long, subtitleItem: SubtitleItem, localUri: String, context: FragmentActivity) {

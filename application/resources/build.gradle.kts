@@ -24,6 +24,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "APP_ID", "\"$appIdVal\"")
         buildConfigField("String", "VLC_OPEN_SUBTITLES_API_KEY", "\"${getOSApiKey()}\"")
+        // A key created on opensubtitles.com, for the local builds: set open_subtitles_personal_api_key in ~/.gradle/gradle.properties
+        buildConfigField("String", "OPEN_SUBTITLES_PERSONAL_API_KEY", "\"${providers.gradleProperty("open_subtitles_personal_api_key").orNull ?: ""}\"")
         vectorDrawables.useSupportLibrary = true
     }
 

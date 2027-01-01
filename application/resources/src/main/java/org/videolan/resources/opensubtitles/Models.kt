@@ -58,6 +58,9 @@ data class Attributes(
         val legacyUploaderId: Int?,
         @field:Json(name = "machine_translated")
         val machineTranslated: Boolean?,
+        // true if the subtitle has been made for the file with the hash sent in the query
+        @field:Json(name = "moviehash_match")
+        val moviehashMatch: Boolean?,
         @field:Json(name = "nb_cd")
         val nbCd: Int?,
         @field:Json(name = "new_download_count")

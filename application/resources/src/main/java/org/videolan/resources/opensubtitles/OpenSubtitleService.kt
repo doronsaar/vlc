@@ -43,6 +43,16 @@ private fun buildClient() = Retrofit.Builder()
 
 fun getOSK() = "${BuildConfig.VLC_OPEN_SUBTITLES_API_KEY}${(-47).forbiddenChars()}Y"
 
+/**
+ * @return the key of the developer if there is one, or the VLC one. null if the app has been built without any key: the server
+ * then refuses the searches and the downloads (HTTP 403)
+ */
+private fun getApiKey() = when {
+    BuildConfig.OPEN_SUBTITLES_PERSONAL_API_KEY.isNotEmpty() -> BuildConfig.OPEN_SUBTITLES_PERSONAL_API_KEY
+    BuildConfig.VLC_OPEN_SUBTITLES_API_KEY.isNotEmpty() -> getOSK().substrlng(55)
+    else -> null
+}
+
 private fun getOkHttpClient(): OkHttpClient {
     val builder = OkHttpClient.Builder()
 
@@ -73,8 +83,8 @@ private class UserAgentInterceptor(val userAgent: String): Interceptor {
         val request: Request = chain.request()
         val requestBuilder = request.newBuilder()
             .header("User-Agent", userAgent)
-            .header("Api-Key", getOSK().substrlng(55))
             .header("Accept", "application/json")
+        getApiKey()?.let { requestBuilder.header("Api-Key", it) }
         if (OpenSubtitleClient.authorizationToken.isNotEmpty())requestBuilder.header("Authorization", OpenSubtitleClient.authorizationToken)
         return chain.proceed(requestBuilder.build())
     }

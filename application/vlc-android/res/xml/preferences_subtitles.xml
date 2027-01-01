@@ -31,6 +31,12 @@
             android:key="subtitle_preferred_language"
             android:persistent="true"
             android:title="@string/subtitle_preferred_language" />
+    <CheckBoxPreference
+            android:defaultValue="true"
+            android:key="subtitles_auto_search"
+            android:summary="@string/subtitles_auto_search_summary"
+            android:title="@string/subtitles_auto_search_title"
+            app:singleLineTitle="false" />
 
     <PreferenceCategory android:title="@string/subtitles_font_style">
         <ListPreference

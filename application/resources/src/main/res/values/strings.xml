@@ -485,6 +485,10 @@
     <string name="subtitle_decoration_outline">Outline</string>
     <string name="subtitles_bold_title">Bold subtitles</string>
     <string name="subtitles_autoload_title">Auto load subtitles</string>
+    <string name="subtitles_auto_search_title">Find subtitles automatically</string>
+    <string name="subtitles_auto_search_summary">When a video starts, search OpenSubtitles for the preferred subtitle language (or the device language if none is set) and use the version that matches the video. The video name and a fingerprint of the file are sent to OpenSubtitles</string>
+    <string name="subtitles_auto_search_found">Matching subtitles found</string>
+    <string name="subtitles_auto_search_not_found">No matching subtitles found</string>
     <string name="previous_color">Previous color</string>
     <string name="new_color">New color</string>
     <string name="subtitles_preset_default">Default</string>
