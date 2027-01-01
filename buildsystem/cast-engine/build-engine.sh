@@ -34,4 +34,4 @@ buildsystem/compile-libvlc.sh -a arm64 --release --with-prebuilt-contribs
 
 mkdir -p "$ROOT/application/app/src/main/jniLibs/arm64-v8a"
 cp "libvlc/jni/$LIB" "$ROOT/application/app/src/main/jniLibs/arm64-v8a/"
-echo "Engine ready. Build the app with: ./gradlew :application:app:assembleDebug"
+echo "Engine ready. Build the app with: gradle :application:app:assembleDebug"
